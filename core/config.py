@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-PANEL_VERSION = "3.0.0"
+PANEL_VERSION = "3.1.0"
 DEFAULT_CFG_DIR = "/etc/vless-reality"
 DEFAULT_PANEL_PORT = 2053
 AUTO_PORT_MIN = 20000
@@ -10,14 +10,26 @@ AUTO_PORT_MAX = 60000
 SINGBOX_CLASH_API_PORT = 19090
 XRAY_API_PORT = 10085
 WARP_OFFICIAL_PORT = 40000
-ACME_DEFAULT_EMAIL = "acme@vaio.com"
+ACME_DEFAULT_EMAIL = ""
 LATENCY_TEST_URL = "https://www.gstatic.com/generate_204"
 
+# Direct GitHub download by default; third-party mirrors are opt-in only via VLESS_GITHUB_MIRROR
 GITHUB_MIRRORS = [
     "",
-    "https://gh-proxy.com/",
-    "https://ghproxy.net/",
-    "https://gh.ddlc.top/",
+]
+
+# Loopback, link-local (cloud metadata), and RFC1918/ULA private ranges blocked for proxy clients
+BLOCKED_PRIVATE_CIDRS = [
+    "127.0.0.0/8",
+    "::1/128",
+    "169.254.0.0/16",
+    "fe80::/10",
+    "10.0.0.0/8",
+    "172.16.0.0/12",
+    "192.168.0.0/16",
+    "fc00::/7",
+    "100.64.0.0/10",
+    "0.0.0.0/8",
 ]
 
 COMMON_SNI_LIST = [

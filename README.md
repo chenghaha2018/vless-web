@@ -9,10 +9,10 @@
   - VLESS 主力系列：`VLESS + Reality`、`VLESS + TLS + Vision`、`VLESS + WS + TLS`、`VLESS + WS (无TLS)`、`VLESS + Reality + XHTTP`（Xray 补充）
   - 落地机专用系列：`Shadowsocks 2022`、`Shadowsocks (传统)`、`SOCKS5`、`HTTP`
   - 默认自动分配 `20000–60000` 随机高位端口，离线生成 X25519 密钥与矢量 SVG 二维码。
-- **多用户月度配额与聚合订阅**：Sing-box 本地回环连接级流量统计、支持按用户独立设置每月自动重置日（到达重置日自动清零并恢复超额停用）、到期自动禁用、Telegram 推送，内置免 Nginx 实时托管订阅（V2Ray Base64 / Clash Mihomo YAML / Surge Conf）。
-- **智能分流与链式落地**：一键主流服务分流规则 + 自定义域名/IP 规则、粘贴单条/多条/Base64 分享链接一键解析预览并导入落地节点、负载均衡池、Cloudflare WARP（WGCF / SOCKS5）、多 IP 进出同源路由。
-- **引擎、BBR 与双栈证书**：Sing-box / Xray 在线更新、BBR + FQ 一键开关、ACME 免费 Let's Encrypt 证书自动申请（支持 IPv4 / IPv6 验证）与自签证书、原始 JSON 配置检视与实时日志流。
-- **安全加固**：PBKDF2-SHA256 密码哈希、HttpOnly SameSite=Strict 会话 Cookie、CSRF 同源校验、IP 级防爆破限流、随机安全入口路径与严格 `CSP: default-src 'self'`。
+- **多用户月度配额与隔离订阅**：Sing-box 密钥保护的本地连接级流量统计、按用户独立月度重置日与到期禁用、Telegram 推送（Token 脱敏存储），内置免 Nginx 托管订阅（管理员主订阅与子用户独立 `sub_token` 严格隔离，支持 V2Ray Base64 / Clash Mihomo YAML / Surge Conf）。
+- **智能分流与链式落地**：一键主流服务分流规则 + 自定义域名/IP 规则、默认强制屏蔽回环/云元数据/内网 SSRF 目标、粘贴单条/多条/Base64 分享链接一键解析预览并导入落地节点、负载均衡池、Cloudflare WARP（WGCF / SOCKS5）、多 IP 进出同源路由。
+- **引擎、BBR 与双栈证书**：Sing-box / Xray 官方直连下载与 SHA-256 完整性校验、BBR + FQ 一键开关、ACME 免费 Let's Encrypt 证书自动申请（支持 IPv4 / IPv6 验证）与自签证书、原始 JSON 配置检视与尾块安全日志流。
+- **安全加固**：PBKDF2-SHA256 密码哈希与无计时侧信道认证、HttpOnly + SameSite=Strict 路径隔离会话 Cookie、登出/改密即刻服务端撤销会话、严格 `CSP: script-src 'self'`、JSON CSRF 校验、IPv6 `/64` + 全局防爆破限流、并发连接限流与 socket 超时保护、跨进程 `flock` 存储锁与代理服务 systemd 沙箱隔离。
 
 ---
 
@@ -25,7 +25,7 @@
 bash <(curl -fsSL https://raw.githubusercontent.com/chenghaha2018/vless-web/main/install.sh)
 ```
 
-> 重复运行同一命令即可热更新面板代码，已有的 `/etc/vless-reality/panel.json` 与 `db.json` 会自动保留；内置 GitHub 镜像兜底，适配受限或 IPv6-only VPS。
+> 重复运行同一命令即可热更新面板代码，已有的 `/etc/vless-reality/panel.json` 与 `db.json` 会自动保留；默认仅直连官方 GitHub，受限网络可显式追加 `--mirror https://<你的可信镜像>/`。
 
 可选自定义参数：
 
@@ -52,7 +52,7 @@ vless-web info                     # 查看监听端口、安全路径与账号
 vless-web status                   # 查看服务运行状态
 vless-web restart                  # 重启面板（修改端口或开启 HTTPS 后）
 vless-web logs                     # 实时查看面板日志
-vless-web reset-password 新密码     # 重置管理员密码
+vless-web reset-password           # 交互式静默重置管理员密码（并踢出所有旧会话）
 vless-web uninstall                # 卸载面板程序（保留 /etc/vless-reality 数据）
 ```
 

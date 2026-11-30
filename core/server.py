@@ -9,6 +9,7 @@ import mimetypes
 import queue
 import socket
 import ssl
+import sys
 import threading
 import time
 import urllib.parse
@@ -20,7 +21,7 @@ from typing import Any
 from .auth import AuthManager
 from .config import SERVICE_PROCESS_MAP
 from .links import generate_qr_svg, parse_proxy_links
-from .modules import PanelController
+from .modules import PanelController, _mask_telegram_config
 from .storage import DataStore
 from .sysutils import SystemHelper, validate_email, validate_hostname
 from .tasks import TaskManager
@@ -30,6 +31,7 @@ class VlessWebServer(ThreadingHTTPServer):
     allow_reuse_address = True
     daemon_threads = True
     request_queue_size = 64
+    max_concurrent_connections = 128
 
     def __init__(
         self,
@@ -43,7 +45,24 @@ class VlessWebServer(ThreadingHTTPServer):
         self.auth = auth
         self.ctrl = controller
         self.web_dir = web_dir
+        self._conn_sem = threading.BoundedSemaphore(self.max_concurrent_connections)
         super().__init__(server_address, PanelRequestHandler)
+
+    def process_request(self, request: Any, client_address: Any) -> None:
+        if not self._conn_sem.acquire(blocking=False):
+            self.shutdown_request(request)
+            return
+        try:
+            super().process_request(request, client_address)
+        except Exception:
+            self._conn_sem.release()
+            raise
+
+    def process_request_thread(self, request: Any, client_address: Any) -> None:
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self._conn_sem.release()
 
     def server_bind(self) -> None:
         if self.address_family == socket.AF_INET6:
@@ -78,7 +97,21 @@ def _create_httpd(
 
 class PanelRequestHandler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
+    timeout = 15
     server: VlessWebServer  # type: ignore[assignment]
+
+    def setup(self) -> None:
+        if hasattr(self.request, "settimeout") and self.timeout is not None:
+            try:
+                self.request.settimeout(self.timeout)
+            except OSError:
+                pass
+        old_timeout = self.timeout
+        self.timeout = None
+        try:
+            super().setup()
+        finally:
+            self.timeout = old_timeout
 
     def log_message(self, format: str, *args: Any) -> None:
         # Suppress noisy per-request stderr logs unless debugging
@@ -94,10 +127,18 @@ class PanelRequestHandler(BaseHTTPRequestHandler):
         peer = self.client_address[0] if self.client_address else ""
         return peer in ("127.0.0.1", "::1", "::ffff:127.0.0.1")
 
+    def _trust_proxy(self) -> bool:
+        return self._is_loopback_peer() and bool(self.server.auth.get_public_settings().get("trust_proxy_headers", False))
+
+    def _is_https(self) -> bool:
+        if isinstance(self.connection, ssl.SSLSocket):
+            return True
+        return self._trust_proxy() and (self.headers.get("X-Forwarded-Proto") or "").strip().lower() == "https"
+
     def _client_ip(self) -> str:
         peer = self.client_address[0] if self.client_address else "unknown"
-        # Only trust X-Forwarded-For when behind a local reverse proxy
-        if self._is_loopback_peer():
+        # Only trust X-Forwarded-For when explicitly configured behind a local reverse proxy
+        if self._trust_proxy():
             xff = self.headers.get("X-Forwarded-For", "")
             if xff:
                 return xff.split(",")[0].strip()
@@ -107,28 +148,41 @@ class PanelRequestHandler(BaseHTTPRequestHandler):
         return self.server.auth.get_public_settings().get("base_path", "")
 
     def _origin(self) -> str:
-        is_https = isinstance(self.connection, ssl.SSLSocket) or (
-            self._is_loopback_peer() and self.headers.get("X-Forwarded-Proto") == "https"
-        )
-        proto = "https" if is_https else "http"
-        host = self.headers.get("Host") or f"127.0.0.1:{self.server.server_port}"
-        return f"{proto}://{host}"
+        proto = "https" if self._is_https() else "http"
+        raw_host = (self.headers.get("Host") or "").strip()
+        if not raw_host or any(ch in raw_host for ch in ("\r", "\n", " ", "/", "\\", "@")):
+            raw_host = f"127.0.0.1:{self.server.server_port}"
+        return f"{proto}://{raw_host}"
 
-    def _check_csrf(self) -> bool:
+    def _check_csrf(self, method: str = "POST") -> bool:
         sec_fetch = (self.headers.get("Sec-Fetch-Site") or "").strip().lower()
         if sec_fetch == "cross-site":
             self._send_error_json(403, "拒绝跨站请求 (CSRF)")
             return False
+        req_host = (self.headers.get("Host") or "").strip().lower()
         origin = (self.headers.get("Origin") or "").strip()
         if origin:
             if origin.lower() == "null":
                 self._send_error_json(403, "拒绝非法 Origin 请求 (CSRF)")
                 return False
             origin_host = urllib.parse.urlsplit(origin).netloc.lower()
-            req_host = (self.headers.get("Host") or "").strip().lower()
             if not req_host or origin_host != req_host:
                 self._send_error_json(403, "跨站请求来源不匹配 (CSRF)")
                 return False
+        else:
+            referer = (self.headers.get("Referer") or "").strip()
+            if referer:
+                ref_host = urllib.parse.urlsplit(referer).netloc.lower()
+                if not req_host or ref_host != req_host:
+                    self._send_error_json(403, "跨站 Referer 来源不匹配 (CSRF)")
+                    return False
+        if method in ("POST", "PUT"):
+            raw_len = (self.headers.get("Content-Length") or "0").strip()
+            if raw_len.isdigit() and int(raw_len) > 0:
+                ctype = (self.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower()
+                if ctype != "application/json":
+                    self._send_error_json(415, "写接口仅接受 application/json 请求体")
+                    return False
         return True
 
     def _read_json_body(self) -> dict[str, Any]:
@@ -168,12 +222,15 @@ class PanelRequestHandler(BaseHTTPRequestHandler):
         self.send_header("Permissions-Policy", "geolocation=(), microphone=(), camera=(), payment=()")
         self.send_header(
             "Content-Security-Policy",
-            "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; "
+            "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; "
             "img-src 'self' data: blob:; connect-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'",
         )
         self.send_header("Cache-Control", "no-store")
-        if isinstance(self.connection, ssl.SSLSocket):
+        if self._is_https():
             self.send_header("Strict-Transport-Security", "max-age=31536000")
+        if status in (401, 403, 404):
+            self.close_connection = True
+            self.send_header("Connection", "close")
         if extra_headers:
             for k, v in extra_headers.items():
                 self.send_header(k, v)
@@ -289,10 +346,11 @@ class PanelRequestHandler(BaseHTTPRequestHandler):
                 self._send_error_json(404, "Not Found")
                 return
 
-            if not self._check_csrf():
+            if not self._check_csrf(method):
                 return
 
-            is_tls = isinstance(self.connection, ssl.SSLSocket)
+            is_tls = self._is_https()
+            cookie_path = self._base_path() or "/"
 
             # Login / Logout endpoints
             if rel_path == "/api/auth/login" and method == "POST":
@@ -305,14 +363,16 @@ class PanelRequestHandler(BaseHTTPRequestHandler):
                 if not ok:
                     self._send_error_json(401, msg)
                     return
-                cookie = f"{AuthManager.COOKIE_NAME}={token}; Path=/; HttpOnly; SameSite=Strict; Max-Age={AuthManager.SESSION_TTL}"
+                cookie = f"{AuthManager.COOKIE_NAME}={token}; Path={cookie_path}; HttpOnly; SameSite=Strict; Max-Age={AuthManager.SESSION_TTL}"
                 if is_tls:
                     cookie += "; Secure"
                 self._send_json({"ok": True, "message": msg}, extra_headers={"Set-Cookie": cookie})
                 return
 
             if rel_path == "/api/auth/logout" and method == "POST":
-                cookie = f"{AuthManager.COOKIE_NAME}=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0"
+                if self._get_session_user():
+                    self.server.auth.revoke_all_sessions()
+                cookie = f"{AuthManager.COOKIE_NAME}=; Path={cookie_path}; HttpOnly; SameSite=Strict; Max-Age=0"
                 if is_tls:
                     cookie += "; Secure"
                 self._send_json({"ok": True}, extra_headers={"Set-Cookie": cookie})
@@ -337,32 +397,47 @@ class PanelRequestHandler(BaseHTTPRequestHandler):
 
     def _handle_subscription_get(self, rel_path: str) -> None:
         parts = [p for p in rel_path.strip("/").split("/") if p]
-        # /sub/<uuid>/<fmt> or /sub/<uuid>/user/<username>/<fmt>
+        # Isolated per-user route: /sub/u/<user_sub_token>/<fmt>
+        # Admin master route:      /sub/<SUB_UUID>/<fmt>
         if len(parts) < 3:
             self._send_bytes(404, b"Invalid subscription URL", "text/plain; charset=utf-8")
             return
-        sub_uuid = parts[1]
-        expected_uuid = self.server.store.get_sub_info().get("SUB_UUID", "")
-        if not expected_uuid or not hmac.compare_digest(sub_uuid, expected_uuid):
-            self._send_bytes(403, b"Invalid subscription token", "text/plain; charset=utf-8")
-            return
 
-        username = None
-        if len(parts) >= 5 and parts[2] == "user":
-            username = urllib.parse.unquote(parts[3])
-            fmt = parts[4]
+        username: str | None = None
+        protocol_filter: str | None = None
+
+        if parts[1] == "u":
+            if len(parts) < 4:
+                self._send_bytes(404, b"Invalid user subscription URL", "text/plain; charset=utf-8")
+                return
+            user_token = parts[2]
+            fmt = parts[3]
+            user_obj = self.server.store.find_user_by_sub_token(user_token)
+            if not user_obj or not user_obj.get("enabled", True):
+                self._send_bytes(403, b"Invalid or disabled user subscription token", "text/plain; charset=utf-8")
+                return
+            username = user_obj["name"]
+            protocol_filter = user_obj["protocol"]
         else:
+            sub_uuid = parts[1]
+            expected_uuid = self.server.store.get_sub_info().get("SUB_UUID", "")
+            if not expected_uuid or not hmac.compare_digest(sub_uuid, expected_uuid):
+                self._send_bytes(403, b"Invalid subscription token", "text/plain; charset=utf-8")
+                return
+            if len(parts) >= 5 and parts[2] == "user":
+                self._send_bytes(403, b"Use isolated per-user subscription token (/sub/u/<token>/<fmt>)", "text/plain; charset=utf-8")
+                return
             fmt = parts[2]
 
         links = self.server.ctrl.links
         if fmt in ("base64", "v2ray"):
-            content = links.generate_v2ray_sub(username=username).encode("utf-8")
+            content = links.generate_v2ray_sub(username=username, protocol_filter=protocol_filter).encode("utf-8")
             self._send_bytes(200, content, "text/plain; charset=utf-8")
         elif fmt in ("clash", "clash.yaml"):
-            content = links.generate_clash_sub(username=username).encode("utf-8")
+            content = links.generate_clash_sub(username=username, protocol_filter=protocol_filter).encode("utf-8")
             self._send_bytes(200, content, "text/yaml; charset=utf-8", {"Content-Disposition": 'inline; filename="clash.yaml"'})
         elif fmt in ("surge", "surge.conf"):
-            content = links.generate_surge_sub(username=username).encode("utf-8")
+            content = links.generate_surge_sub(username=username, protocol_filter=protocol_filter).encode("utf-8")
             self._send_bytes(200, content, "text/plain; charset=utf-8", {"Content-Disposition": 'inline; filename="surge.conf"'})
         else:
             self._send_bytes(404, b"Unknown format", "text/plain; charset=utf-8")
@@ -424,7 +499,7 @@ class PanelRequestHandler(BaseHTTPRequestHandler):
             self._send_json({"ok": True, "data": ctrl.installer.get_cores_status(check_remote=check)})
             return
         if path == "/api/users":
-            self._send_json({"ok": True, "data": ctrl.list_users_enriched()})
+            self._send_json({"ok": True, "data": ctrl.list_users_enriched(origin=self._origin())})
             return
         if path == "/api/subscriptions":
             self._send_json({"ok": True, "data": ctrl.get_subscription_overview(origin=self._origin())})
@@ -483,6 +558,12 @@ class PanelRequestHandler(BaseHTTPRequestHandler):
             self._send_error_json(404, "任务不存在")
             return
 
+        self.close_connection = True
+        if hasattr(self.connection, "settimeout"):
+            try:
+                self.connection.settimeout(30)
+            except OSError:
+                pass
         self.send_response(HTTPStatus.OK)
         self.send_header("Content-Type", "text/event-stream; charset=utf-8")
         self.send_header("Cache-Control", "no-cache")
@@ -521,6 +602,19 @@ class PanelRequestHandler(BaseHTTPRequestHandler):
 
     def _handle_api_write(self, method: str, path: str, body: dict[str, Any], qs: dict[str, list[str]]) -> None:
         ctrl = self.server.ctrl
+
+        # QR code via POST body (avoids exposing proxy credentials in URL query strings)
+        if path == "/api/qr" and method == "POST":
+            text = str(body.get("text") or "")
+            if not text:
+                self._send_error_json(400, "缺少 text 参数")
+                return
+            if len(text) > 2048:
+                self._send_error_json(400, "二维码文本过长（最多 2048 字符）")
+                return
+            svg = generate_qr_svg(text)
+            self._send_bytes(200, svg.encode("utf-8"), "image/svg+xml; charset=utf-8")
+            return
 
         # Protocols
         if path == "/api/protocols/install" and method == "POST":
@@ -580,7 +674,7 @@ class PanelRequestHandler(BaseHTTPRequestHandler):
             return
         if path == "/api/telegram" and method == "POST":
             cfg = self.server.store.save_telegram_config(body)
-            self._send_json({"ok": True, "data": cfg})
+            self._send_json({"ok": True, "data": _mask_telegram_config(cfg)})
             return
         if path == "/api/telegram/test" and method == "POST":
             ok, msg = ctrl.send_telegram("✅ VLESS-Web 面板 Telegram 通知测试成功！")
@@ -719,7 +813,7 @@ class PanelRequestHandler(BaseHTTPRequestHandler):
         # Certificates
         if path == "/api/certs/acme" and method == "POST":
             domain = validate_hostname(str(body.get("domain") or ""), label="域名")
-            email = validate_email(str(body.get("email") or "acme@vaio.com"))
+            email = validate_email(str(body.get("email") or ""), allow_empty=True)
             tid = ctrl.tasks.submit(f"申请 ACME 证书 ({domain})", lambda log: ctrl.installer.issue_acme_cert(domain, log, email=email))
             self._send_json({"ok": True, "task_id": tid})
             return
@@ -807,21 +901,22 @@ def run_server(
     httpd, display_host = _create_httpd(listen_host, listen_port, store, auth, ctrl, web_dir)
 
     scheme = "http"
-    if settings.get("tls_enabled") and settings.get("tls_cert") and settings.get("tls_key"):
-        cert_p, key_p = Path(settings["tls_cert"]), Path(settings["tls_key"])
-        if cert_p.exists() and key_p.exists():
-            ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-            ctx.minimum_version = ssl.TLSVersion.TLSv1_2
-            ctx.load_cert_chain(certfile=str(cert_p), keyfile=str(key_p))
-            httpd.socket = ctx.wrap_socket(httpd.socket, server_side=True)
-            scheme = "https"
+    if settings.get("tls_enabled"):
+        cert_p, key_p = Path(settings.get("tls_cert") or ""), Path(settings.get("tls_key") or "")
+        if not settings.get("tls_cert") or not settings.get("tls_key") or not cert_p.is_file() or not key_p.is_file():
+            raise RuntimeError("panel.json 已开启 tls_enabled，但证书或私钥文件缺失，拒绝降级为明文 HTTP 启动")
+        ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+        ctx.load_cert_chain(certfile=str(cert_p), keyfile=str(key_p))
+        httpd.socket = ctx.wrap_socket(httpd.socket, server_side=True)
+        scheme = "https"
 
     bp = settings.get("base_path", "")
     print("=" * 60)
     print(f"  VLESS-Web 独立面板已启动 {'[演示模式]' if sys_helper.demo_mode else '[生产模式]'}")
     print(f"  监听地址: {scheme}://{display_host}:{listen_port}{bp}/")
     print(f"  数据目录: {store.cfg_dir}")
-    if auth.initial_credentials:
+    if auth.initial_credentials and (sys_helper.demo_mode or sys.stdout.isatty()):
         print(f"  初始账号: {auth.initial_credentials['username']}")
         print(f"  初始密码: {auth.initial_credentials['password']}")
     print("=" * 60, flush=True)

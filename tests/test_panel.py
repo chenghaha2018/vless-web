@@ -15,13 +15,14 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
 from core.auth import AuthManager, hash_password, verify_password
-from core.config import PROTOCOL_CATALOG
+from core.config import GITHUB_MIRRORS, PROTOCOL_CATALOG
+from core.installer import BinaryInstaller
 from core.links import generate_qr_svg
-from core.modules import PanelController
+from core.modules import PanelController, _read_tail_lines
 from core.server import PanelRequestHandler
 from core.storage import DataStore
 from core.sysutils import SystemHelper, generate_reality_keypair
-from core.tasks import TaskManager
+from core.tasks import TaskLogger, TaskManager
 
 
 class _FakeSocket:
@@ -70,7 +71,8 @@ def _http_call(
         f"Content-Length: {len(payload)}",
     ]
     if body is not None or raw_body is not None:
-        hdr_lines.append("Content-Type: application/json")
+        if not extra_headers or not any(k.lower() == "content-type" for k in extra_headers):
+            hdr_lines.append("Content-Type: application/json")
     if cookies:
         hdr_lines.append("Cookie: " + "; ".join(f"{k}={v}" for k, v in cookies.items()))
     if extra_headers:
@@ -151,10 +153,11 @@ def test_end_to_end_http() -> None:
         st, _, _ = req("/", prefix=False)
         assert st == 404
 
-        # 2. Static UI served under secret base path
+        # 2. Static UI served under secret base path (meta tag, zero inline scripts)
         st, hdrs, html = req("/")
         assert st == 200 and "text/html" in hdrs["content-type"]
-        assert 'window.__VLESS_BASE_PATH__ = "/sec-panel"' in html.decode("utf-8")
+        assert '<meta name="vless-base-path" content="/sec-panel">' in html.decode("utf-8")
+        assert "<script>window.__VLESS_BASE_PATH__" not in html.decode("utf-8")
         st, _, css = req("/styles.css")
         assert st == 200 and len(css) > 1000
         st, _, js = req("/app.js")
@@ -205,8 +208,11 @@ def test_end_to_end_http() -> None:
         sb_types = {ib["type"] for ib in sb_cfg["inbounds"]}
         assert sb_types == {"vless", "shadowsocks", "socks", "http"}
         assert sb_cfg["experimental"]["clash_api"]["external_controller"] == "127.0.0.1:19090"
+        assert len(sb_cfg["experimental"]["clash_api"].get("secret") or "") >= 32
+        assert any("127.0.0.0/8" in (r.get("ip_cidr") or []) and r.get("outbound") == "block" for r in sb_cfg["route"]["rules"])
         xray_cfg = json.loads((Path(td) / "config.json").read_text(encoding="utf-8"))
         assert len(xray_cfg["inbounds"]) == 2  # api + vless-xhttp
+        assert any("127.0.0.0/8" in (r.get("ip") or []) and r.get("outboundTag") == "block" for r in xray_cfg["routing"]["rules"])
 
         # 5b. Live network speed endpoint
         st, _, ns_raw = req("/api/net-speed")
@@ -225,9 +231,11 @@ def test_end_to_end_http() -> None:
         })
         assert st == 200 and json.loads(ur)["ok"] is True
         st, _, ul = req("/api/users")
-        users = json.loads(ul)["data"]["users"]
+        users_payload = json.loads(ul)["data"]
+        users = users_payload["users"]
         alice = next(u for u in users if u["name"] == "alice")
-        assert "vless://" in alice["share_link"] and alice["reset_day"] == 1
+        assert "vless://" in alice["share_link"] and alice["reset_day"] == 1 and alice.get("sub_token")
+        assert f"/sub/u/{alice['sub_token']}/base64" in alice["sub_urls"]["v2ray"]
 
         # Simulate prior-month quota exhaustion and verify automatic monthly reset & re-enable
         db_obj = srv.store.get_db()
@@ -269,9 +277,20 @@ def test_end_to_end_http() -> None:
         st, _, bad_sub = _http_call(srv, "GET", "/sub/wrong-uuid/base64")
         assert st == 403
 
-        # 9. QR API
-        st, hdrs, qr_raw = req("/api/qr?text=" + urllib.parse.quote(decoded_links.splitlines()[0]))
+        # 8b. Isolated per-user subscription token returns ONLY Alice's credential (no master / landing nodes)
+        st, _, alice_sub_raw = _http_call(srv, "GET", f"/sub/u/{alice['sub_token']}/base64")
+        assert st == 200
+        alice_links = base64.b64decode(alice_sub_raw).decode("utf-8")
+        alice_lines = [l for l in alice_links.splitlines() if l.strip()]
+        assert len(alice_lines) == 1 and alice_lines[0].startswith(f"vless://{alice['uuid']}@")
+        st, _, legacy_user_sub = _http_call(srv, "GET", f"/sub/{sub_uuid}/user/alice/base64")
+        assert st == 403
+
+        # 9. QR API (POST body avoids secrets in URL + GET compat)
+        st, hdrs, qr_raw = req("/api/qr", "POST", {"text": decoded_links.splitlines()[0]})
         assert st == 200 and "image/svg+xml" in hdrs["content-type"] and b"<svg" in qr_raw
+        st, hdrs, qr_raw2 = req("/api/qr?text=" + urllib.parse.quote(decoded_links.splitlines()[0]))
+        assert st == 200 and "image/svg+xml" in hdrs["content-type"] and b"<svg" in qr_raw2
 
         # 10. Routing + WARP + Chain (link import + parse) + Balancer + Multi-IP
         st, _, wr = req("/api/routing/warp/wgcf", "POST", {})
@@ -366,42 +385,60 @@ def test_security_hardening() -> None:
         ctrl = PanelController(store, sys_h, tasks)
         srv = _TestServer(store, auth, ctrl, ROOT / "web")
 
-        # 1. Spoofed X-Forwarded-For from non-loopback peer CANNOT bypass brute-force lockout
+        # 1. Spoofed X-Forwarded-For from BOTH external AND loopback peer CANNOT bypass lockout when trust_proxy_headers=False
+        for peer in ("203.0.113.77", "127.0.0.1"):
+            for i in range(5):
+                st, _, _ = _http_call(
+                    srv, "POST", "/sec-audit/api/auth/login",
+                    body={"username": "admin", "password": f"wrong-{i}"},
+                    extra_headers={"X-Forwarded-For": f"198.51.100.{i + 1}"},
+                    peer_ip=peer,
+                )
+                assert st == 401
+            st, _, locked_raw = _http_call(
+                srv, "POST", "/sec-audit/api/auth/login",
+                body={"username": "admin", "password": "StrongPassword!2026"},
+                extra_headers={"X-Forwarded-For": "198.51.100.250"},
+                peer_ip=peer,
+            )
+            assert st == 401 and "登录失败次数过多" in locked_raw.decode("utf-8")
+
+        # 1b. IPv6 /64 subnet rotation shares one rate-limit bucket
         for i in range(5):
             st, _, _ = _http_call(
                 srv, "POST", "/sec-audit/api/auth/login",
-                body={"username": "admin", "password": f"wrong-{i}"},
-                extra_headers={"X-Forwarded-For": f"198.51.100.{i + 1}"},
-                peer_ip="203.0.113.77",
+                body={"username": "admin", "password": f"bad-v6-{i}"},
+                peer_ip=f"2001:db8:abcd:1234::{i + 1}",
             )
             assert st == 401
-        st, _, locked_raw = _http_call(
+        st, _, v6_locked = _http_call(
             srv, "POST", "/sec-audit/api/auth/login",
             body={"username": "admin", "password": "StrongPassword!2026"},
-            extra_headers={"X-Forwarded-For": "198.51.100.250"},
-            peer_ip="203.0.113.77",
+            peer_ip="2001:db8:abcd:1234::ffff",
         )
-        assert st == 401 and "登录失败次数过多" in locked_raw.decode("utf-8")
+        assert st == 401 and "登录失败次数过多" in v6_locked.decode("utf-8")
 
-        # 2. Normal login from another IP works & sets hardened cookie + security headers
+        # 2. Normal login from another IP works & sets hardened scoped cookie + strict script-src 'self' CSP
         cookies: dict[str, str] = {}
         st, hdrs, _ = _http_call(
             srv, "POST", "/sec-audit/api/auth/login",
             body={"username": "admin", "password": "StrongPassword!2026"},
             cookies=cookies,
             extra_headers={"Origin": "http://127.0.0.1:2053"},
+            peer_ip="198.51.100.55",
         )
         assert st == 200
-        assert "SameSite=Strict" in hdrs.get("set-cookie", "")
-        assert "HttpOnly" in hdrs.get("set-cookie", "")
+        set_cookie = hdrs.get("set-cookie", "")
+        assert "SameSite=Strict" in set_cookie and "HttpOnly" in set_cookie and "Path=/sec-audit;" in set_cookie
         assert hdrs.get("x-frame-options") == "DENY"
         assert hdrs.get("x-content-type-options") == "nosniff"
         assert hdrs.get("referrer-policy") == "no-referrer"
-        assert "default-src 'self'" in hdrs.get("content-security-policy", "")
+        csp = hdrs.get("content-security-policy", "")
+        assert "default-src 'self'" in csp and "script-src 'self';" in csp
         assert "permissions-policy" in hdrs
         assert hdrs.get("server") == "VLESS-Web"
 
-        # 3. Cross-origin CSRF rejected with 403
+        # 3. Cross-origin CSRF (Origin, Sec-Fetch-Site, Referer) & non-JSON form Content-Type rejected
         st, _, _ = _http_call(
             srv, "POST", "/sec-audit/api/bbr/enable",
             body={}, cookies=cookies,
@@ -414,6 +451,18 @@ def test_security_hardening() -> None:
             extra_headers={"Sec-Fetch-Site": "cross-site"},
         )
         assert st == 403
+        st, _, _ = _http_call(
+            srv, "POST", "/sec-audit/api/bbr/enable",
+            body={}, cookies=cookies,
+            extra_headers={"Referer": "https://evil.example/phish"},
+        )
+        assert st == 403
+        st, _, _ = _http_call(
+            srv, "POST", "/sec-audit/api/bbr/enable",
+            raw_body=b"a=1", cookies=cookies,
+            extra_headers={"Content-Type": "application/x-www-form-urlencoded"},
+        )
+        assert st == 415
 
         # 4. Arbitrary systemd service control rejected with 400
         st, _, raw = _http_call(
@@ -481,7 +530,115 @@ def test_security_hardening() -> None:
         st, _, trav_body = _http_call(srv, "GET", "/sec-audit/../core/auth.py", cookies=cookies)
         assert st == 200 and b"hash_password" not in trav_body and b"<!DOCTYPE html>" in trav_body
 
-        print("[PASS] Security hardening audit suite (XFF rate-limit, CSRF, headers, injection, allowlist, traversal)")
+        # 10. Public unauthenticated SOCKS5/HTTP proxy rejected; loopback noauth allowed
+        st, _, _ = _http_call(
+            srv, "POST", "/sec-audit/api/protocols/install",
+            body={"protocol": "socks", "port": 25003, "auth_mode": "noauth", "listen_addr": ""},
+            cookies=cookies,
+        )
+        assert st == 400
+        st, _, _ = _http_call(
+            srv, "POST", "/sec-audit/api/protocols/install",
+            body={"protocol": "http", "port": 25004, "auth_mode": "noauth", "listen_addr": "8.8.8.8"},
+            cookies=cookies,
+        )
+        assert st == 400
+
+        # 11. YAML/UUID injection in user APIs, malformed Telegram token, and invalid IP routing rejected
+        vless_defs = ctrl.generate_protocol_defaults("vless")
+        store.upsert_protocol_instance("vless", vless_defs)
+        st, _, protos_raw = _http_call(srv, "GET", "/sec-audit/api/protocols", cookies=cookies)
+        assert st == 200 and "private_key" not in json.loads(protos_raw)["data"][0]["instances"][0]
+
+        st, _, _ = _http_call(
+            srv, "POST", "/sec-audit/api/users",
+            body={"protocol": "vless", "name": "mallory", "uuid": "bad\n  - name: injected"},
+            cookies=cookies,
+        )
+        assert st == 400
+        st, _, _ = _http_call(
+            srv, "POST", "/sec-audit/api/telegram",
+            body={"enabled": True, "bot_token": "123:abc/../../getMe", "chat_id": "999"},
+            cookies=cookies,
+        )
+        assert st == 400
+        st, _, tg_ok = _http_call(
+            srv, "POST", "/sec-audit/api/telegram",
+            body={"enabled": True, "bot_token": "123456:AAHvalidToken_1234567890", "chat_id": "999"},
+            cookies=cookies,
+        )
+        assert st == 200 and json.loads(tg_ok)["data"]["bot_token"] == "" and json.loads(tg_ok)["data"]["bot_token_configured"] is True
+        st, _, _ = _http_call(
+            srv, "POST", "/sec-audit/api/routing/ip-routing",
+            body={"enabled": True, "rules": [{"inbound_ip": "not-an-ip", "outbound_ip": "1.1.1.1"}]},
+            cookies=cookies,
+        )
+        assert st == 400
+
+        # 12. Chain link parser defaults insecure=False unless explicitly set
+        st, _, parse_r = _http_call(
+            srv, "POST", "/sec-audit/api/routing/chain/parse",
+            body={"links": "trojan://pass@tr.example.com:443?security=tls&sni=tr.example.com#SafeTrojan"},
+            cookies=cookies,
+        )
+        assert st == 200 and json.loads(parse_r)["data"]["nodes"][0]["insecure"] is False
+
+        # 13. Supply-chain integrity: no silent third-party mirrors & SHA-256 mismatch rejected
+        assert GITHUB_MIRRORS == [""]
+        inst_helper = BinaryInstaller(store, sys_h)
+        dummy_pkg = Path(td) / "dummy.bin"
+        dummy_pkg.write_bytes(b"binary-content-check")
+        tlog = TaskLogger(tasks, "t0")
+        try:
+            inst_helper._verify_integrity(dummy_pkg, "0" * 64, False, "test-bin", tlog)
+            raise AssertionError("SHA-256 mismatch should fail")
+        except RuntimeError:
+            pass
+        try:
+            inst_helper._verify_integrity(dummy_pkg, "", True, "test-bin", tlog)
+            raise AssertionError("Mirror download without SHA-256 should fail")
+        except RuntimeError:
+            pass
+
+        # 14. Tail log reader handles bounded slices safely
+        big_log = Path(td) / "sample.log"
+        big_log.write_text("\n".join(f"line-{i}" for i in range(500)) + "\n", encoding="utf-8")
+        assert _read_tail_lines(big_log, 5) == ["line-495", "line-496", "line-497", "line-498", "line-499"]
+
+        # 15. Password change requires current_password & min length 8; logout & CLI reset revoke old tokens
+        st, _, _ = _http_call(
+            srv, "POST", "/sec-audit/api/settings",
+            body={"new_password": "NewStrongPassword!99"},
+            cookies=cookies,
+        )
+        assert st == 400
+        st, _, _ = _http_call(
+            srv, "POST", "/sec-audit/api/settings",
+            body={"current_password": "StrongPassword!2026", "new_password": "short"},
+            cookies=cookies,
+        )
+        assert st == 400
+
+        copied_cookies = dict(cookies)
+        st, _, _ = _http_call(srv, "POST", "/sec-audit/api/auth/logout", body={}, cookies=cookies)
+        assert st == 200
+        st, _, _ = _http_call(srv, "GET", "/sec-audit/api/dashboard", cookies=copied_cookies)
+        assert st == 401
+
+        # Re-login then verify CLI force_reset_password immediately invalidates existing session
+        cookies2: dict[str, str] = {}
+        st, _, _ = _http_call(
+            srv, "POST", "/sec-audit/api/auth/login",
+            body={"username": "admin", "password": "StrongPassword!2026"},
+            cookies=cookies2,
+            peer_ip="198.51.100.88",
+        )
+        assert st == 200
+        AuthManager(store, init_overrides={"force_reset_password": "CliResetPassword!2026"})
+        st, _, _ = _http_call(srv, "GET", "/sec-audit/api/dashboard", cookies=cookies2)
+        assert st == 401
+
+        print("[PASS] Security hardening audit suite (SSRF, Clash secret, SHA256, isolated subs, IPv6/XFF, CSRF/CSP, revocation, validation)")
 
 
 def test_singbox_auto_migration() -> None:

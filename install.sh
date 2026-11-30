@@ -6,6 +6,7 @@ INSTALL_DIR="/opt/vless-web"
 DATA_DIR="/etc/vless-reality"
 GITHUB_REPO="${GITHUB_REPO:-chenghaha2018/vless-web}"
 GITHUB_BRANCH="${GITHUB_BRANCH:-main}"
+GITHUB_MIRROR="${GITHUB_MIRROR:-}"
 PANEL_PORT="${PANEL_PORT:-2053}"
 PANEL_USER="${PANEL_USER:-admin}"
 PANEL_PASS="${PANEL_PASS:-}"
@@ -27,6 +28,7 @@ while [[ $# -gt 0 ]]; do
         --path) PANEL_PATH="$2"; shift 2 ;;
         --repo) GITHUB_REPO="$2"; shift 2 ;;
         --branch) GITHUB_BRANCH="$2"; shift 2 ;;
+        --mirror) GITHUB_MIRROR="$2"; shift 2 ;;
         *) shift ;;
     esac
 done
@@ -94,8 +96,10 @@ elif [[ -n "${PANEL_TAR_URL:-}" ]]; then
     info "从 $PANEL_TAR_URL 下载面板压缩包..."
     tmp=$(mktemp -d)
     curl -fsSL "$PANEL_TAR_URL" -o "$tmp/vless-web.tar.gz"
+    tar -xzf "$tmp/vless-web.tar.gz" -C "$tmp" --strip-components=1
+    [[ ! -f "$tmp/app.py" || ! -d "$tmp/core" || ! -d "$tmp/web" ]] && { rm -rf "$tmp"; err "压缩包目录结构不正确，缺少 app.py/core/web"; }
     rm -rf "$INSTALL_DIR/core" "$INSTALL_DIR/web"
-    tar -xzf "$tmp/vless-web.tar.gz" -C "$INSTALL_DIR" --strip-components=1
+    cp -rf "$tmp/app.py" "$tmp/core" "$tmp/web" "$INSTALL_DIR/"
     rm -rf "$tmp"
     chmod +x "$INSTALL_DIR/app.py"
     ok "面板代码下载完成"
@@ -103,14 +107,17 @@ elif [[ -n "${GITHUB_REPO:-}" ]]; then
     info "从 GitHub 仓库 ${GITHUB_REPO} (${GITHUB_BRANCH}) 下载面板..."
     tmp=$(mktemp -d)
     raw_url="https://github.com/${GITHUB_REPO}/archive/refs/heads/${GITHUB_BRANCH}.tar.gz"
-    downloaded=false
-    for mirror in "" "https://gh-proxy.com/" "https://ghproxy.net/"; do
-        if curl -fsSL --connect-timeout 15 --max-time 90 "${mirror}${raw_url}" -o "$tmp/vless-web.tar.gz" && [[ -s "$tmp/vless-web.tar.gz" ]]; then
-            downloaded=true
-            break
-        fi
-    done
-    [[ "$downloaded" != "true" ]] && { rm -rf "$tmp"; err "下载失败，请检查仓库地址或网络连通性: $raw_url"; }
+    dl_url="$raw_url"
+    if [[ -n "$GITHUB_MIRROR" ]]; then
+        [[ "$GITHUB_MIRROR" != https://* ]] && { rm -rf "$tmp"; err "--mirror 必须以 https:// 开头"; }
+        [[ "$GITHUB_MIRROR" != */ ]] && GITHUB_MIRROR="${GITHUB_MIRROR}/"
+        dl_url="${GITHUB_MIRROR}${raw_url}"
+        warn "已按显式参数启用自定义镜像源: $GITHUB_MIRROR"
+    fi
+    if ! curl -fsSL --connect-timeout 15 --max-time 90 "$dl_url" -o "$tmp/vless-web.tar.gz" || [[ ! -s "$tmp/vless-web.tar.gz" ]]; then
+        rm -rf "$tmp"
+        err "下载失败，请检查网络连通性（受限网络可显式传入 --mirror https://<镜像域名>/）: $dl_url"
+    fi
     tar -xzf "$tmp/vless-web.tar.gz" -C "$tmp" --strip-components=1
     [[ ! -f "$tmp/app.py" || ! -d "$tmp/core" || ! -d "$tmp/web" ]] && { rm -rf "$tmp"; err "压缩包目录结构不正确，缺少 app.py/core/web"; }
     rm -rf "$INSTALL_DIR/core" "$INSTALL_DIR/web"
@@ -125,7 +132,7 @@ fi
 # 3. 初始化面板配置与账号密码
 if [[ ! -f "$DATA_DIR/panel.json" ]]; then
     [[ -z "$PANEL_PASS" ]] && PANEL_PASS=$(python3 -c "import secrets; print(secrets.token_urlsafe(12))")
-    [[ -z "$PANEL_PATH" ]] && PANEL_PATH="/vless-$(python3 -c "import secrets; print(secrets.token_hex(4))")"
+    [[ -z "$PANEL_PATH" ]] && PANEL_PATH="/vless-$(python3 -c "import secrets; print(secrets.token_hex(8))")"
     INSTALL_DIR="$INSTALL_DIR" DATA_DIR="$DATA_DIR" PANEL_PORT="$PANEL_PORT" PANEL_USER="$PANEL_USER" PANEL_PASS="$PANEL_PASS" PANEL_PATH="$PANEL_PATH" python3 - <<'PYEOF'
 import os, sys
 sys.path.insert(0, os.environ["INSTALL_DIR"])
@@ -161,6 +168,8 @@ WorkingDirectory=$INSTALL_DIR
 ExecStart=/usr/bin/env python3 $INSTALL_DIR/app.py --data-dir $DATA_DIR
 Restart=always
 RestartSec=3
+PrivateTmp=yes
+ProtectControlGroups=yes
 StandardOutput=append:/var/log/vless-web.log
 StandardError=append:/var/log/vless-web.log
 
@@ -192,12 +201,13 @@ else
     nohup python3 "$INSTALL_DIR/app.py" --data-dir "$DATA_DIR" >> /var/log/vless-web.log 2>&1 &
 fi
 
-# 5. 安装定时任务 (流量统计 + 到期检查)
+# 5. 清理旧版重复定时任务（流量同步与到期重置统一由 vless-web 守护进程内置调度，避免多进程写冲突与流量双计）
 if command -v crontab >/dev/null 2>&1; then
-    (crontab -l 2>/dev/null | grep -v "vless-web/app.py" || true
-     echo "*/5 * * * * /usr/bin/env python3 $INSTALL_DIR/app.py --data-dir $DATA_DIR --sync-traffic >/dev/null 2>&1"
-     echo "0 3 * * * /usr/bin/env python3 $INSTALL_DIR/app.py --data-dir $DATA_DIR --check-expire >/dev/null 2>&1") | crontab -
-    ok "已配置流量统计与到期检查定时任务"
+    existing_cron=$(crontab -l 2>/dev/null || true)
+    if echo "$existing_cron" | grep -q "vless-web/app.py"; then
+        echo "$existing_cron" | grep -v "vless-web/app.py" | crontab - || true
+        ok "已移除旧版重复 crontab 任务（统一由面板守护进程安全调度）"
+    fi
 fi
 
 # 6. 创建快捷管理命令 vless-web
@@ -217,8 +227,16 @@ case "${1:-info}" in
         python3 "$INSTALL_DIR/app.py" --data-dir "$DATA_DIR" --show-info
         ;;
     reset-password)
-        [[ -z "$2" ]] && { echo "用法: vless-web reset-password <新密码>"; exit 1; }
-        python3 "$INSTALL_DIR/app.py" --data-dir "$DATA_DIR" --reset-password "$2"
+        if [[ -n "${2:-}" ]]; then
+            printf '%s\n' "$2" | python3 "$INSTALL_DIR/app.py" --data-dir "$DATA_DIR" --reset-password-stdin
+        else
+            read -rsp "请输入新管理员密码 (至少 8 位): " new_pw
+            echo ""
+            read -rsp "请再次确认新密码: " new_pw2
+            echo ""
+            [[ "$new_pw" != "$new_pw2" ]] && { echo "两次输入的密码不一致"; exit 1; }
+            printf '%s\n' "$new_pw" | python3 "$INSTALL_DIR/app.py" --data-dir "$DATA_DIR" --reset-password-stdin
+        fi
         ;;
     logs)
         tail -n 100 -f /var/log/vless-web.log

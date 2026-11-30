@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import hashlib
+import hmac
 import json
 import os
 import re
@@ -19,27 +21,56 @@ from .storage import DataStore
 from .sysutils import SystemHelper, validate_email, validate_hostname, validate_version_tag
 from .tasks import TaskLogger
 
+_MAX_DOWNLOAD_BYTES = 256 * 1024 * 1024
+_MAX_EXTRACT_BYTES = 512 * 1024 * 1024
+_MAX_EXTRACT_FILES = 500
+
+
+def _sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as f:
+        while True:
+            chunk = f.read(65536)
+            if not chunk:
+                break
+            h.update(chunk)
+    return h.hexdigest().lower()
+
 
 def _safe_extract_zip(pkg: Path, dest: Path) -> None:
     dest_resolved = dest.resolve()
+    total_bytes = 0
     with zipfile.ZipFile(pkg, "r") as zf:
-        for info in zf.infolist():
+        infos = zf.infolist()
+        if len(infos) > _MAX_EXTRACT_FILES:
+            raise RuntimeError("压缩包文件数量超限")
+        for info in infos:
             target = (dest_resolved / info.filename).resolve()
             if not target.is_relative_to(dest_resolved):
                 raise RuntimeError(f"检测到非法压缩包路径: {info.filename}")
+            total_bytes += max(0, info.file_size)
+            if total_bytes > _MAX_EXTRACT_BYTES:
+                raise RuntimeError("压缩包解压体积超限")
         zf.extractall(dest_resolved)
 
 
 def _safe_extract_tar(pkg: Path, mode: str, dest: Path) -> None:
     dest_resolved = dest.resolve()
+    total_bytes = 0
     with tarfile.open(pkg, mode) as tf:
         members = []
-        for m in tf.getmembers():
+        raw_members = tf.getmembers()
+        if len(raw_members) > _MAX_EXTRACT_FILES:
+            raise RuntimeError("归档文件数量超限")
+        for m in raw_members:
             if m.issym() or m.islnk() or m.isdev():
                 continue
             target = (dest_resolved / m.name).resolve()
             if not target.is_relative_to(dest_resolved):
                 raise RuntimeError(f"检测到非法归档路径: {m.name}")
+            total_bytes += max(0, m.size)
+            if total_bytes > _MAX_EXTRACT_BYTES:
+                raise RuntimeError("归档解压体积超限")
             members.append(m)
         tf.extractall(dest_resolved, members=members)
 
@@ -137,20 +168,80 @@ class BinaryInstaller:
             },
         }
 
-    def _download_with_mirrors(self, url: str, dest: Path, log: TaskLogger) -> bool:
-        mirrors = GITHUB_MIRRORS if url.startswith("https://github.com/") else [""]
+    def _fetch_github_asset_sha256(self, repo: str, tag: str, asset_name: str) -> str:
+        """Fetch official SHA-256 digest from GitHub Releases API (or official .dgst/.sha256 asset)."""
+        url = f"https://api.github.com/repos/{repo}/releases/tags/{tag}"
+        req = urllib.request.Request(url, headers={"User-Agent": "VLESS-Web/3.1", "Accept": "application/vnd.github+json"})
+        try:
+            with urllib.request.urlopen(req, timeout=12) as resp:
+                rel = json.loads(resp.read(512 * 1024).decode("utf-8"))
+        except Exception:
+            return ""
+        assets = rel.get("assets") or []
+        for asset in assets:
+            if asset.get("name") == asset_name:
+                dig = str(asset.get("digest") or "").strip().lower()
+                if dig.startswith("sha256:") and re.fullmatch(r"[0-9a-f]{64}", dig[7:]):
+                    return dig[7:]
+        # Fallback: official .dgst (Xray) or .sha256 / checksums file hosted directly on github.com
+        for asset in assets:
+            aname = str(asset.get("name") or "")
+            dl = str(asset.get("browser_download_url") or "")
+            if not dl.startswith("https://github.com/"):
+                continue
+            if aname in (f"{asset_name}.dgst", f"{asset_name}.sha256", f"{asset_name}.sha256sum"):
+                try:
+                    dreq = urllib.request.Request(dl, headers={"User-Agent": "VLESS-Web/3.1"})
+                    with urllib.request.urlopen(dreq, timeout=12) as resp:
+                        txt = resp.read(65536).decode("utf-8", errors="ignore")
+                    m = re.search(r"(?:SHA2-256|SHA256)\s*=\s*([0-9a-fA-F]{64})", txt) or re.search(r"\b([0-9a-fA-F]{64})\b", txt)
+                    if m:
+                        return m.group(1).lower()
+                except Exception:
+                    pass
+        return ""
+
+    def _download_with_mirrors(self, url: str, dest: Path, log: TaskLogger) -> tuple[bool, bool]:
+        """Download binary with bounded size. Returns (success, used_third_party_mirror)."""
+        mirrors = list(GITHUB_MIRRORS) if url.startswith("https://github.com/") else [""]
+        opt_mirror = (os.environ.get("VLESS_GITHUB_MIRROR") or "").strip()
+        if opt_mirror and url.startswith("https://github.com/"):
+            if opt_mirror.startswith("https://"):
+                if not opt_mirror.endswith("/"):
+                    opt_mirror += "/"
+                if opt_mirror not in mirrors:
+                    mirrors.append(opt_mirror)
         for prefix in mirrors:
             full_url = f"{prefix}{url}" if prefix else url
             log.info(f"尝试下载: {full_url}")
             try:
-                req = urllib.request.Request(full_url, headers={"User-Agent": "VLESS-Web/2.0"})
+                req = urllib.request.Request(full_url, headers={"User-Agent": "VLESS-Web/3.1"})
+                written = 0
                 with urllib.request.urlopen(req, timeout=60) as resp, dest.open("wb") as out:
-                    shutil.copyfileobj(resp, out)
+                    while True:
+                        chunk = resp.read(65536)
+                        if not chunk:
+                            break
+                        written += len(chunk)
+                        if written > _MAX_DOWNLOAD_BYTES:
+                            raise RuntimeError("下载文件体积超过安全上限")
+                        out.write(chunk)
                 if dest.stat().st_size > 1024:
-                    return True
+                    return True, bool(prefix)
             except Exception as exc:
                 log.warn(f"下载失败 ({exc}), 尝试下一源...")
-        return False
+        return False, False
+
+    def _verify_integrity(self, pkg: Path, expected_sha256: str, used_mirror: bool, label: str, log: TaskLogger) -> None:
+        actual = _sha256_file(pkg)
+        if expected_sha256:
+            if not hmac.compare_digest(actual, expected_sha256.lower()):
+                raise RuntimeError(f"{label} SHA-256 完整性校验失败（期望 {expected_sha256[:16]}...，实际 {actual[:16]}...），已中止安装")
+            log.ok(f"{label} SHA-256 完整性校验通过 ({actual[:16]}...)")
+        elif used_mirror:
+            raise RuntimeError(f"无法获取官方 SHA-256 摘要，拒绝安装来自第三方镜像的 {label}")
+        else:
+            log.warn(f"未获取到 {label} 上游 SHA-256 摘要，已完成直连官方 HTTPS 下载 ({actual[:16]}...)")
 
     def install_xray(self, log: TaskLogger, version: str = "", channel: str = "stable") -> str:
         if self.sys.demo_mode:
@@ -170,11 +261,15 @@ class BinaryInstaller:
         if not xarch:
             raise RuntimeError(f"不支持的 CPU 架构: {arch}")
 
-        url = f"https://github.com/XTLS/Xray-core/releases/download/v{version}/Xray-linux-{xarch}.zip"
+        asset_name = f"Xray-linux-{xarch}.zip"
+        url = f"https://github.com/XTLS/Xray-core/releases/download/v{version}/{asset_name}"
+        expected_sha = self._fetch_github_asset_sha256("XTLS/Xray-core", f"v{version}", asset_name)
         with tempfile.TemporaryDirectory() as td:
             pkg = Path(td) / "xray.zip"
-            if not self._download_with_mirrors(url, pkg, log):
+            ok_dl, used_mirror = self._download_with_mirrors(url, pkg, log)
+            if not ok_dl:
                 raise RuntimeError("Xray-core 下载失败，请检查网络连接")
+            self._verify_integrity(pkg, expected_sha, used_mirror, f"Xray-core v{version}", log)
             _safe_extract_zip(pkg, Path(td))
             src_bin = Path(td) / "xray"
             if not src_bin.exists():
@@ -210,11 +305,15 @@ class BinaryInstaller:
         if not sarch:
             raise RuntimeError(f"不支持的 CPU 架构: {arch}")
 
-        url = f"https://github.com/SagerNet/sing-box/releases/download/v{version}/sing-box-{version}-linux-{sarch}.tar.gz"
+        asset_name = f"sing-box-{version}-linux-{sarch}.tar.gz"
+        url = f"https://github.com/SagerNet/sing-box/releases/download/v{version}/{asset_name}"
+        expected_sha = self._fetch_github_asset_sha256("SagerNet/sing-box", f"v{version}", asset_name)
         with tempfile.TemporaryDirectory() as td:
             pkg = Path(td) / "sing-box.tar.gz"
-            if not self._download_with_mirrors(url, pkg, log):
+            ok_dl, used_mirror = self._download_with_mirrors(url, pkg, log)
+            if not ok_dl:
                 raise RuntimeError("Sing-box 下载失败")
+            self._verify_integrity(pkg, expected_sha, used_mirror, f"Sing-box v{version}", log)
             _safe_extract_tar(pkg, "r:gz", Path(td))
             found = list(Path(td).rglob("sing-box"))
             bin_file = next((p for p in found if p.is_file()), None)
@@ -233,95 +332,27 @@ class BinaryInstaller:
         arch = self.sys.detect_arch()
         with tempfile.TemporaryDirectory() as td:
             tdp = Path(td)
-            if name in ("snell", "snell-v5"):
-                sarch = {"amd64": "amd64", "arm64": "aarch64", "armv7": "armv7l"}.get(arch)
-                ver = "5.0.1" if name == "snell-v5" else "4.1.1"
-                dest_name = "snell-server-v5" if name == "snell-v5" else "snell-server"
-                url = f"https://dl.nssurge.com/snell/snell-server-v{ver}-linux-{sarch}.zip"
-                pkg = tdp / "snell.zip"
-                if not self._download_with_mirrors(url, pkg, log):
-                    raise RuntimeError(f"{name} 下载失败")
-                _safe_extract_zip(pkg, tdp)
-                shutil.copy2(tdp / "snell-server", f"/usr/local/bin/{dest_name}")
-                os.chmod(f"/usr/local/bin/{dest_name}", 0o755)
-                log.ok(f"{dest_name} v{ver} 安装完成")
-                return
-
-            if name == "anytls":
-                rel = self.fetch_github_releases("anytls/anytls-go", force=True)
-                ver = rel.get("stable") or "0.0.8"
-                url = f"https://github.com/anytls/anytls-go/releases/download/v{ver}/anytls_{ver}_linux_{arch}.zip"
-                pkg = tdp / "anytls.zip"
-                if not self._download_with_mirrors(url, pkg, log):
-                    raise RuntimeError("anytls 下载失败")
-                _safe_extract_zip(pkg, tdp)
-                shutil.copy2(tdp / "anytls-server", "/usr/local/bin/anytls-server")
-                os.chmod("/usr/local/bin/anytls-server", 0o755)
-                log.ok(f"anytls-server v{ver} 安装完成")
-                return
-
-            if name == "shadow-tls":
-                rel = self.fetch_github_releases("ihciah/shadow-tls", force=True)
-                ver = rel.get("stable") or "0.2.25"
-                sarch = {
-                    "amd64": "x86_64-unknown-linux-musl",
-                    "arm64": "aarch64-unknown-linux-musl",
-                    "armv7": "armv7-unknown-linux-musleabihf",
-                }.get(arch)
-                url = f"https://github.com/ihciah/shadow-tls/releases/download/v{ver}/shadow-tls-{sarch}"
-                pkg = tdp / "shadow-tls"
-                if not self._download_with_mirrors(url, pkg, log):
-                    raise RuntimeError("shadow-tls 下载失败")
-                shutil.copy2(pkg, "/usr/local/bin/shadow-tls")
-                os.chmod("/usr/local/bin/shadow-tls", 0o755)
-                log.ok(f"shadow-tls v{ver} 安装完成")
-                return
-
             if name == "wgcf":
                 rel = self.fetch_github_releases("ViRb3/wgcf", force=True)
-                ver = rel.get("stable") or "2.2.29"
-                url = f"https://github.com/ViRb3/wgcf/releases/download/v{ver}/wgcf_{ver}_linux_{arch}"
+                ver = validate_version_tag(rel.get("stable") or "2.2.29") or "2.2.29"
+                asset_name = f"wgcf_{ver}_linux_{arch}"
+                url = f"https://github.com/ViRb3/wgcf/releases/download/v{ver}/{asset_name}"
+                expected_sha = self._fetch_github_asset_sha256("ViRb3/wgcf", f"v{ver}", asset_name)
                 pkg = tdp / "wgcf"
-                if not self._download_with_mirrors(url, pkg, log):
+                ok_dl, used_mirror = self._download_with_mirrors(url, pkg, log)
+                if not ok_dl:
                     raise RuntimeError("wgcf 下载失败")
+                self._verify_integrity(pkg, expected_sha, used_mirror, f"wgcf v{ver}", log)
                 shutil.copy2(pkg, "/usr/local/bin/wgcf")
                 os.chmod("/usr/local/bin/wgcf", 0o755)
                 log.ok(f"wgcf v{ver} 安装完成")
-                return
-
-            if name == "naive":
-                req = urllib.request.Request(
-                    "https://api.github.com/repos/klzgrad/forwardproxy/releases/latest",
-                    headers={"User-Agent": "VLESS-Web/2.0"},
-                )
-                with urllib.request.urlopen(req, timeout=15) as resp:
-                    rel_data = json.loads(resp.read().decode("utf-8"))
-                pat = "amd64|x86_64" if arch == "amd64" else ("arm64|aarch64" if arch == "arm64" else "armv7")
-                dl_url = ""
-                for asset in rel_data.get("assets") or []:
-                    aname = asset.get("name", "")
-                    if "linux" in aname.lower() and re.search(pat, aname, re.I):
-                        dl_url = asset.get("browser_download_url", "")
-                        break
-                if not dl_url:
-                    raise RuntimeError("未找到适配当前架构的 NaïveProxy (Caddy) 发布包")
-                pkg = tdp / "caddy.tar.xz"
-                if not self._download_with_mirrors(dl_url, pkg, log):
-                    raise RuntimeError("NaïveProxy (Caddy) 下载失败")
-                _safe_extract_tar(pkg, "r:xz", tdp)
-                found = next((p for p in tdp.rglob("caddy") if p.is_file()), None)
-                if not found:
-                    raise RuntimeError("解压后未找到 caddy 二进制")
-                shutil.copy2(found, "/usr/local/bin/caddy")
-                os.chmod("/usr/local/bin/caddy", 0o755)
-                log.ok("NaïveProxy (Caddy) 安装完成")
                 return
 
         raise RuntimeError(f"未知二进制组件: {name}")
 
     def issue_acme_cert(self, domain: str, log: TaskLogger, email: str = ACME_DEFAULT_EMAIL) -> dict[str, str]:
         domain = validate_hostname(domain, label="域名")
-        email = validate_email(email or ACME_DEFAULT_EMAIL)
+        email = validate_email(email or ACME_DEFAULT_EMAIL, allow_empty=True)
         cert_dir = self.store.cfg_dir / "certs"
         cert_file = cert_dir / "server.crt"
         key_file = cert_dir / "server.key"
@@ -340,13 +371,13 @@ class BinaryInstaller:
             log.info("正在安装 acme.sh ...")
             with tempfile.TemporaryDirectory() as td:
                 installer_script = Path(td) / "get-acme.sh"
-                req = urllib.request.Request("https://get.acme.sh", headers={"User-Agent": "VLESS-Web/2.1"})
+                req = urllib.request.Request("https://get.acme.sh", headers={"User-Agent": "VLESS-Web/3.1"})
                 with urllib.request.urlopen(req, timeout=30) as resp:
-                    installer_script.write_bytes(resp.read())
-                rc, out, err = self.sys.run_cmd(
-                    ["sh", str(installer_script), f"email={email}"],
-                    timeout=90,
-                )
+                    installer_script.write_bytes(resp.read(2 * 1024 * 1024))
+                install_cmd = ["sh", str(installer_script)]
+                if email:
+                    install_cmd.append(f"email={email}")
+                rc, out, err = self.sys.run_cmd(install_cmd, timeout=90)
             if rc != 0 or not acme.exists():
                 raise RuntimeError(f"acme.sh 安装失败: {err or out}")
 

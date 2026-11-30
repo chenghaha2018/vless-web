@@ -27,6 +27,7 @@ def main() -> int:
     parser.add_argument("--username", default=None, help="首次初始化时的管理员用户名")
     parser.add_argument("--password", default=None, help="首次初始化时的管理员密码")
     parser.add_argument("--reset-password", default=None, help="重置管理员密码后退出")
+    parser.add_argument("--reset-password-stdin", action="store_true", help="从标准输入安全读取新密码并重置后退出")
     parser.add_argument("--show-info", action="store_true", help="显示面板端口、入口路径与用户名后退出")
     parser.add_argument("--sync-traffic", action="store_true", help="同步 Xray 用户流量并退出 (供 cron 调用)")
     parser.add_argument("--check-expire", action="store_true", help="检查用户到期与按月重置并退出 (供 cron 调用)")
@@ -35,11 +36,17 @@ def main() -> int:
     demo_mode = bool(args.demo or os.name == "nt")
     data_dir = args.data_dir or (os.path.join(os.path.dirname(os.path.abspath(__file__)), "demo_data") if demo_mode else DEFAULT_CFG_DIR)
 
-    if args.reset_password:
+    if args.reset_password or args.reset_password_stdin:
+        new_pw = args.reset_password
+        if args.reset_password_stdin:
+            new_pw = sys.stdin.readline().rstrip("\r\n")
+        if not new_pw or len(new_pw) < 8:
+            print("错误: 新密码长度不能少于 8 位", file=sys.stderr)
+            return 1
         store = DataStore(data_dir, demo_mode=demo_mode)
-        auth = AuthManager(store, init_overrides={"force_reset_password": args.reset_password})
+        auth = AuthManager(store, init_overrides={"force_reset_password": new_pw})
         info = auth.get_public_settings()
-        print(f"管理员 [{info['username']}] 密码已重置成功。")
+        print(f"管理员 [{info['username']}] 密码已重置成功，所有旧登录会话已立即失效。")
         return 0
 
     if args.show_info:

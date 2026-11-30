@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Any
 
 from .config import (
+    BLOCKED_PRIVATE_CIDRS,
     PROTOCOL_CATALOG,
     ROUTING_PRESETS,
     SINGBOX_CLASH_API_PORT,
@@ -196,7 +197,7 @@ class ConfigGenerator:
                 "security": "tls",
                 "tlsSettings": {
                     "serverName": sni,
-                    "allowInsecure": bool(node.get("insecure", True)),
+                    "allowInsecure": bool(node.get("insecure", False)),
                 },
             }
             if net == "ws":
@@ -229,7 +230,7 @@ class ConfigGenerator:
                 stream["security"] = "tls"
                 stream["tlsSettings"] = {
                     "serverName": sni,
-                    "allowInsecure": bool(node.get("insecure", True)),
+                    "allowInsecure": bool(node.get("insecure", False)),
                 }
             if net == "ws":
                 ws_cfg: dict[str, Any] = {"path": node.get("path", "/")}
@@ -257,7 +258,7 @@ class ConfigGenerator:
             stream = {"network": net}
             if str(node.get("security", "tls")).lower() == "tls":
                 stream["security"] = "tls"
-                stream["tlsSettings"] = {"serverName": sni, "allowInsecure": bool(node.get("insecure", True))}
+                stream["tlsSettings"] = {"serverName": sni, "allowInsecure": bool(node.get("insecure", False))}
             if net == "ws":
                 stream["wsSettings"] = {"path": node.get("path", "/"), "headers": {"Host": node.get("host") or sni}}
             elif net == "grpc":
@@ -379,28 +380,19 @@ class ConfigGenerator:
                     "strategy": {"type": strategy},
                 })
 
-        # Global routing rules
-        routing_rules: list[dict[str, Any]] = [{"type": "field", "inboundTag": ["api"], "outboundTag": "api"}]
+        # Global routing rules (API first, then strict SSRF block for loopback/metadata/private CIDRs)
+        routing_rules: list[dict[str, Any]] = [
+            {"type": "field", "inboundTag": ["api"], "outboundTag": "api"},
+            {"type": "field", "ip": list(BLOCKED_PRIVATE_CIDRS), "outboundTag": "block"},
+            {"type": "field", "domain": ["full:localhost", "domain:localhost", "domain:local"], "outboundTag": "block"},
+        ]
 
-        # WARP loop protection rules
+        # WARP loop protection rules (never allow proxy clients to reach loopback/private IPs)
         if any(t.startswith("warp") for t in added_tags) or warp_mode != "disabled":
             if warp_mode == "wgcf":
-                routing_rules.extend([
-                    {"type": "field", "domain": ["engage.cloudflareclient.com"], "outboundTag": "direct"},
-                    {
-                        "type": "field",
-                        "ip": [
-                            "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "127.0.0.0/8",
-                            "169.254.0.0/16", "224.0.0.0/4", "fc00::/7", "fe80::/10",
-                        ],
-                        "outboundTag": "direct",
-                    },
-                ])
+                routing_rules.append({"type": "field", "domain": ["engage.cloudflareclient.com"], "outboundTag": "direct"})
             elif warp_mode == "official":
-                routing_rules.extend([
-                    {"type": "field", "network": "udp", "outboundTag": "direct"},
-                    {"type": "field", "ip": ["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "127.0.0.0/8"], "outboundTag": "direct"},
-                ])
+                routing_rules.append({"type": "field", "network": "udp", "outboundTag": "direct"})
 
         # Multi-IP routing outbounds
         ip_routing = self.store.get_ip_routing()
@@ -848,7 +840,7 @@ class ConfigGenerator:
                 "server": server,
                 "server_port": port,
                 "password": node.get("password", ""),
-                "tls": {"enabled": True, "server_name": sni, "insecure": bool(node.get("insecure", True))},
+                "tls": {"enabled": True, "server_name": sni, "insecure": bool(node.get("insecure", False))},
             }
             if str(node.get("network", "tcp")).lower() == "ws":
                 out["transport"] = {"type": "ws", "path": node.get("path", "/"), "headers": {"Host": node.get("host") or sni}}
@@ -866,7 +858,7 @@ class ConfigGenerator:
                     "reality": {"enabled": True, "public_key": node.get("public_key", ""), "short_id": node.get("short_id", "")},
                 }
             elif sec == "tls":
-                out["tls"] = {"enabled": True, "server_name": sni, "insecure": bool(node.get("insecure", True))}
+                out["tls"] = {"enabled": True, "server_name": sni, "insecure": bool(node.get("insecure", False))}
             if str(node.get("network", "tcp")).lower() == "ws":
                 out["transport"] = {"type": "ws", "path": node.get("path", "/"), "headers": {"Host": node.get("host") or sni}}
         elif ntype == "vmess":
@@ -881,7 +873,7 @@ class ConfigGenerator:
                 "alter_id": int(node.get("alter_id", 0)),
             }
             if str(node.get("security", "tls")).lower() == "tls":
-                out["tls"] = {"enabled": True, "server_name": sni, "insecure": bool(node.get("insecure", True))}
+                out["tls"] = {"enabled": True, "server_name": sni, "insecure": bool(node.get("insecure", False))}
             if str(node.get("network", "ws")).lower() == "ws":
                 out["transport"] = {"type": "ws", "path": node.get("path", "/"), "headers": {"Host": node.get("host") or sni}}
         elif ntype == "hysteria2":
@@ -891,7 +883,7 @@ class ConfigGenerator:
                 "server": server,
                 "server_port": port,
                 "password": node.get("password", ""),
-                "tls": {"enabled": True, "server_name": node.get("sni") or server, "insecure": bool(node.get("insecure", True))},
+                "tls": {"enabled": True, "server_name": node.get("sni") or server, "insecure": bool(node.get("insecure", False))},
             }
             if node.get("obfs"):
                 out["obfs"] = {"type": node["obfs"], "password": node.get("obfs_password", "")}
@@ -910,7 +902,7 @@ class ConfigGenerator:
                     "enabled": True,
                     "server_name": node.get("sni") or server,
                     "alpn": [a.strip() for a in alpn_raw.split(",") if a.strip()],
-                    "insecure": bool(node.get("insecure", True)),
+                    "insecure": bool(node.get("insecure", False)),
                 },
             }
         else:
@@ -995,19 +987,17 @@ class ConfigGenerator:
                 else:
                     _add_out({"type": "selector", "tag": f"balancer-{gname}", "outbounds": members, "default": members[0]})
 
-        # Routing rules
-        route_rules: list[dict[str, Any]] = []
+        # Routing rules: always block loopback, cloud metadata & private CIDRs first to prevent SSRF
+        route_rules: list[dict[str, Any]] = [
+            {"ip_cidr": list(BLOCKED_PRIVATE_CIDRS), "outbound": "block"},
+            {"domain": ["localhost"], "outbound": "block"},
+            {"domain_suffix": [".localhost", ".local"], "outbound": "block"},
+        ]
         if warp_ready:
             if warp_mode == "wgcf":
-                route_rules.extend([
-                    {"domain": ["engage.cloudflareclient.com"], "outbound": "direct"},
-                    {"ip_cidr": ["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "127.0.0.0/8", "fc00::/7", "fe80::/10"], "outbound": "direct"},
-                ])
+                route_rules.append({"domain": ["engage.cloudflareclient.com"], "outbound": "direct"})
             elif warp_mode == "official":
-                route_rules.extend([
-                    {"network": "udp", "outbound": "direct"},
-                    {"ip_cidr": ["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "127.0.0.0/8"], "outbound": "direct"},
-                ])
+                route_rules.append({"network": "udp", "outbound": "direct"})
 
         # User-level routing (auth_user)
         for u in self.store.list_users():
@@ -1239,113 +1229,18 @@ class ConfigGenerator:
             "experimental": {
                 "clash_api": {
                     "external_controller": f"127.0.0.1:{SINGBOX_CLASH_API_PORT}",
+                    "secret": self.store.get_clash_api_secret(),
                 }
             },
             "inbounds": inbounds,
             "outbounds": outbounds,
+            "route": {"rules": route_rules, "final": "direct"},
         }
         if endpoints:
             config["endpoints"] = endpoints
-        if route_rules:
-            config["route"] = {"rules": route_rules, "final": "direct"}
 
         self.store._write_json(self.store.cfg_dir / "singbox.json", config, mode=0o600)
         return config
-
-    # ── Standalone Protocol Configs ──────────────────────────────────────────
-
-    def generate_standalone_config(self, protocol: str, inst: dict[str, Any]) -> None:
-        cfg_dir = self.store.cfg_dir
-        port = int(inst["port"])
-        listen_addr = self.sys.listen_addr()
-        ipv6_flag = "true" if listen_addr == "::" else "false"
-
-        if protocol == "snell":
-            psk = validate_safe_token(str(inst["psk"]), label="Snell PSK")
-            content = (
-                "[snell-server]\n"
-                f"listen = 0.0.0.0:{port}\n"
-                f"psk = {psk}\n"
-                f"ipv6 = {ipv6_flag}\n"
-                "obfs = off\n"
-            )
-            self.store._write_text(cfg_dir / "snell.conf", content, mode=0o600)
-
-        elif protocol == "snell-v5":
-            psk = validate_safe_token(str(inst["psk"]), label="Snell PSK")
-            ver = int(inst.get("version", 5))
-            content = (
-                "[snell-server]\n"
-                f"listen = {fmt_hostport(listen_addr, port)}\n"
-                f"psk = {psk}\n"
-                f"version = {ver}\n"
-                f"ipv6 = {ipv6_flag}\n"
-                "obfs = off\n"
-            )
-            self.store._write_text(cfg_dir / "snell-v5.conf", content, mode=0o600)
-
-        elif protocol in ("snell-shadowtls", "snell-v5-shadowtls"):
-            bport = int(inst["snell_backend_port"])
-            psk = validate_safe_token(str(inst["psk"]), label="Snell PSK")
-            fname = "snell-v5-shadowtls.conf" if protocol == "snell-v5-shadowtls" else "snell-shadowtls.conf"
-            extra = f"ipv6 = {ipv6_flag}\n" if protocol == "snell-v5-shadowtls" else ""
-            content = (
-                "[snell-server]\n"
-                f"listen = 127.0.0.1:{bport}\n"
-                f"psk = {psk}\n"
-                f"{extra}"
-                "obfs = off\n"
-            )
-            self.store._write_text(cfg_dir / fname, content, mode=0o600)
-
-        elif protocol == "ss2022-shadowtls":
-            bport = int(inst["ss_backend_port"])
-            backend_cfg = {
-                "log": {"loglevel": "warning"},
-                "inbounds": [{
-                    "port": bport,
-                    "listen": "127.0.0.1",
-                    "protocol": "shadowsocks",
-                    "settings": {
-                        "method": inst.get("method", "2022-blake3-aes-256-gcm"),
-                        "password": inst["password"],
-                        "network": "tcp,udp",
-                    },
-                }],
-                "outbounds": [{"protocol": "freedom"}],
-            }
-            self.store._write_json(cfg_dir / "ss2022-shadowtls-backend.json", backend_cfg, mode=0o600)
-
-        elif protocol == "naive":
-            domain = validate_hostname(str(inst["domain"]), label="域名")
-            username = validate_safe_token(str(inst["username"]), label="用户名")
-            password = validate_safe_token(str(inst["password"]), label="密码")
-            caddyfile = (
-                "{\n"
-                "    order forward_proxy before file_server\n"
-                "    admin off\n"
-                "}\n\n"
-                f":{port}, {domain}:{port} {{\n"
-                "    tls {\n"
-                "        protocols tls1.2 tls1.3\n"
-                "    }\n"
-                "    forward_proxy {\n"
-                f"        basic_auth {username} {password}\n"
-                "        hide_ip\n"
-                "        hide_via\n"
-                "        probe_resistance\n"
-                "    }\n"
-                "    file_server {\n"
-                "        root /var/www/html\n"
-                "    }\n"
-                "}\n"
-            )
-            self.store._write_text(cfg_dir / "Caddyfile", caddyfile, mode=0o600)
-            if self.sys.is_linux_root():
-                Path("/var/www/html").mkdir(parents=True, exist_ok=True)
-                idx = Path("/var/www/html/index.html")
-                if not idx.exists():
-                    idx.write_text("<html><body><h1>Welcome</h1></body></html>\n", encoding="utf-8")
 
     # ── Service Unit Writers (systemd & OpenRC) ──────────────────────────────
 
@@ -1398,6 +1293,13 @@ class ConfigGenerator:
                 "Restart=always",
                 "RestartSec=3",
                 "LimitNOFILE=51200",
+                "NoNewPrivileges=yes",
+                "PrivateTmp=yes",
+                "ProtectSystem=full",
+                "ProtectHome=yes",
+                "ProtectKernelTunables=yes",
+                "ProtectKernelModules=yes",
+                "ProtectControlGroups=yes",
                 "",
                 "[Install]",
                 "WantedBy=multi-user.target",
@@ -1411,9 +1313,7 @@ class ConfigGenerator:
         if not meta:
             return
         cfg_dir = str(self.store.cfg_dir)
-        svc = meta["service"]
         core = meta["core"]
-        listen_addr = self.sys.listen_addr()
 
         if core == "xray":
             self._write_unit("vless-reality", "VLESS-Web Xray Service", f"/usr/local/bin/xray run -c {cfg_dir}/config.json")
@@ -1422,48 +1322,3 @@ class ConfigGenerator:
         if core == "singbox":
             self._write_unit("vless-singbox", "VLESS-Web Sing-box Service", f"/usr/local/bin/sing-box run -c {cfg_dir}/singbox.json")
             return
-
-        instances = self.store.get_protocol_instances(protocol)
-        if not instances:
-            return
-        inst = instances[0]
-
-        if protocol == "snell":
-            self._write_unit(svc, "Snell v4 Proxy", f"/usr/local/bin/snell-server -c {cfg_dir}/snell.conf")
-        elif protocol == "snell-v5":
-            self._write_unit(svc, "Snell v5 Proxy", f"/usr/local/bin/snell-server-v5 -c {cfg_dir}/snell-v5.conf")
-        elif protocol == "anytls":
-            pw = validate_safe_token(str(inst["password"]), label="AnyTLS 密码")
-            cmd = f"/usr/local/bin/anytls-server -l {fmt_hostport(listen_addr, int(inst['port']))} -p {pw}"
-            self._write_unit(svc, "AnyTLS Proxy", cmd)
-        elif protocol == "naive":
-            self._write_unit(svc, "NaiveProxy (Caddy)", f"/usr/local/bin/caddy run --config {cfg_dir}/Caddyfile")
-        elif protocol in ("snell-shadowtls", "snell-v5-shadowtls", "ss2022-shadowtls"):
-            backend_svc = meta["backend_service"]
-            if protocol == "ss2022-shadowtls":
-                bport = int(inst["ss_backend_port"])
-                bcmd = f"/usr/local/bin/xray run -c {cfg_dir}/ss2022-shadowtls-backend.json"
-            elif protocol == "snell-v5-shadowtls":
-                bport = int(inst["snell_backend_port"])
-                bcmd = f"/usr/local/bin/snell-server-v5 -c {cfg_dir}/snell-v5-shadowtls.conf"
-            else:
-                bport = int(inst["snell_backend_port"])
-                bcmd = f"/usr/local/bin/snell-server -c {cfg_dir}/snell-shadowtls.conf"
-            self._write_unit(backend_svc, f"Backend for {protocol}", bcmd, before=f"{svc}.service")
-            sni = validate_hostname(str(inst.get("sni") or "www.microsoft.com"), label="SNI 域名")
-            stls_pw = validate_safe_token(str(inst["stls_password"]), label="ShadowTLS 密码")
-            stls_cmd = (
-                f"/usr/local/bin/shadow-tls --v3 server "
-                f"--listen {fmt_hostport(listen_addr, int(inst['port']))} "
-                f"--server 127.0.0.1:{bport} "
-                f"--tls {sni}:443 "
-                f"--password {stls_pw}"
-            )
-            self._write_unit(
-                svc,
-                f"ShadowTLS ({protocol})",
-                stls_cmd,
-                env="MONOIO_FORCE_LEGACY_DRIVER=1",
-                requires=f"{backend_svc}.service",
-                after=f"{backend_svc}.service",
-            )

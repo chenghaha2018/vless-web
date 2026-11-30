@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import copy
 import datetime
+import hmac
 import json
 import os
 import secrets
@@ -14,7 +15,80 @@ import uuid
 from pathlib import Path
 from typing import Any
 
+try:
+    import fcntl as _fcntl
+except ImportError:
+    _fcntl = None  # type: ignore[assignment]
+
 from .config import PROTOCOL_CATALOG, ROUTING_PRESETS, SINGBOX_PROTOCOLS
+from .sysutils import (
+    validate_date_iso,
+    validate_hostname,
+    validate_ip_address,
+    validate_safe_token,
+    validate_telegram_chat_id,
+    validate_telegram_token,
+    validate_uuid,
+)
+
+_ALLOWED_IP_MODES = ("as_is", "prefer_ipv4", "prefer_ipv6", "ipv4_only", "ipv6_only")
+_ALLOWED_CHAIN_TYPES = ("socks", "http", "shadowsocks", "trojan", "vless", "vmess", "hysteria2", "tuic", "anytls")
+_ALLOWED_BALANCER_STRATEGIES = ("leastPing", "leastLoad", "roundRobin", "random")
+
+
+def _validate_routing_target(val: str) -> str:
+    v = (val or "default").strip() or "default"
+    if any(ch in v for ch in ("\r", "\n", "\t", "\x00")):
+        raise ValueError("分流出口包含非法控制字符")
+    if v in ("default", "direct", "warp", "block"):
+        return v
+    if v.startswith(("chain:", "balancer:")):
+        target = v.split(":", 1)[1].strip()
+        if not target or len(target) > 64:
+            raise ValueError("分流目标名称无效")
+        return v
+    raise ValueError(f"无效的分流出口: {v}")
+
+
+class _ProcessRLock:
+    """Reentrant thread + POSIX cross-process flock lock protecting db.json & panel.json."""
+
+    def __init__(self, lock_file: Path):
+        self._rlock = threading.RLock()
+        self._lock_file = lock_file
+        self._depth = 0
+        self._fd: int | None = None
+
+    def __enter__(self) -> "_ProcessRLock":
+        self._rlock.acquire()
+        try:
+            if self._depth == 0 and _fcntl is not None:
+                self._lock_file.parent.mkdir(parents=True, exist_ok=True)
+                fd = os.open(str(self._lock_file), os.O_CREAT | os.O_RDWR, 0o600)
+                try:
+                    _fcntl.flock(fd, _fcntl.LOCK_EX)
+                except Exception:
+                    os.close(fd)
+                    raise
+                self._fd = fd
+            self._depth += 1
+        except Exception:
+            self._rlock.release()
+            raise
+        return self
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        try:
+            self._depth -= 1
+            if self._depth == 0 and self._fd is not None:
+                try:
+                    if _fcntl is not None:
+                        _fcntl.flock(self._fd, _fcntl.LOCK_UN)
+                finally:
+                    os.close(self._fd)
+                    self._fd = None
+        finally:
+            self._rlock.release()
 
 
 def _now_iso() -> str:
@@ -27,10 +101,10 @@ class DataStore:
     def __init__(self, cfg_dir: str, demo_mode: bool = False):
         self.cfg_dir = Path(cfg_dir)
         self.demo_mode = demo_mode
-        self.lock = threading.RLock()
         self.cfg_dir.mkdir(parents=True, exist_ok=True)
         (self.cfg_dir / "certs").mkdir(parents=True, exist_ok=True)
         (self.cfg_dir / "subscription").mkdir(parents=True, exist_ok=True)
+        self.lock = _ProcessRLock(self.cfg_dir / ".store.lock")
         if os.name != "nt":
             for secure_dir in (self.cfg_dir, self.cfg_dir / "certs"):
                 try:
@@ -157,6 +231,14 @@ class DataStore:
             if proto not in PROTOCOL_CATALOG and "_port_" not in proto:
                 sb_sec.pop(proto, None)
                 changed = True
+        # Backfill isolated per-user subscription tokens for existing users
+        for sec in (sb_sec, xray_sec):
+            for cfg in sec.values():
+                for inst in self.normalize_instances(cfg):
+                    for u in inst.get("users") or []:
+                        if isinstance(u, dict) and u.get("name") and not u.get("sub_token"):
+                            u["sub_token"] = secrets.token_urlsafe(18)
+                            changed = True
         return changed
 
     def get_db(self) -> dict[str, Any]:
@@ -350,8 +432,19 @@ class DataStore:
                         "last_reset_ym": str(u.get("last_reset_ym") or ""),
                         "quota_exceeded": bool(u.get("quota_exceeded", False)),
                         "alert_level": int(u.get("alert_level") or 0),
+                        "sub_token": str(u.get("sub_token") or ""),
                     })
         return users
+
+    def find_user_by_sub_token(self, token: str) -> dict[str, Any] | None:
+        if not token or len(token) < 12:
+            return None
+        matched: dict[str, Any] | None = None
+        for u in self.list_users():
+            utok = u.get("sub_token") or ""
+            if utok and hmac.compare_digest(token, utok):
+                matched = u
+        return matched
 
     def add_user(
         self,
@@ -381,15 +474,19 @@ class DataStore:
             today = datetime.date.today()
             rday = max(0, min(28, int(reset_day or 0)))
             quota_bytes = int(max(0, float(quota_gb)) * 1073741824)
+            valid_uuid = validate_uuid(credential, label="用户 UUID")
+            valid_expire = validate_date_iso(expire_date, allow_empty=True)
+            valid_routing = _validate_routing_target(routing or "default")
             user_obj = {
                 "name": name,
-                "uuid": credential,
+                "uuid": valid_uuid,
+                "sub_token": secrets.token_urlsafe(18),
                 "quota": quota_bytes,
                 "used": 0,
                 "enabled": True,
                 "created": today.isoformat(),
-                "expire_date": expire_date.strip(),
-                "routing": routing or "default",
+                "expire_date": valid_expire,
+                "routing": valid_routing,
                 "reset_day": rday,
                 "last_reset_ym": today.strftime("%Y-%m") if (rday > 0 and today.day >= rday) else "",
             }
@@ -421,9 +518,9 @@ class DataStore:
                         if "enabled" in updates and updates["enabled"] is not None:
                             u["enabled"] = bool(updates["enabled"])
                         if "expire_date" in updates and updates["expire_date"] is not None:
-                            u["expire_date"] = str(updates["expire_date"]).strip()
+                            u["expire_date"] = validate_date_iso(str(updates["expire_date"]), allow_empty=True)
                         if "routing" in updates and updates["routing"] is not None:
-                            u["routing"] = str(updates["routing"]).strip() or "default"
+                            u["routing"] = _validate_routing_target(str(updates["routing"]))
                         if "reset_day" in updates and updates["reset_day"] is not None:
                             rday = max(0, min(28, int(updates["reset_day"])))
                             u["reset_day"] = rday
@@ -431,7 +528,9 @@ class DataStore:
                             if rday > 0 and today.day >= rday:
                                 u["last_reset_ym"] = today.strftime("%Y-%m")
                         if "uuid" in updates and updates["uuid"]:
-                            u["uuid"] = str(updates["uuid"]).strip()
+                            u["uuid"] = validate_uuid(str(updates["uuid"]), label="用户 UUID")
+                        if updates.get("reset_sub_token"):
+                            u["sub_token"] = secrets.token_urlsafe(18)
                         if updates.get("reset_used"):
                             u["used"] = 0
                             u["alert_level"] = 0
@@ -472,6 +571,15 @@ class DataStore:
         domains: str = "",
         ip_version: str = "prefer_ipv4",
     ) -> dict[str, Any]:
+        rule_type = (rule_type or "custom").strip()
+        if rule_type != "custom" and rule_type != "all" and rule_type not in ROUTING_PRESETS:
+            raise ValueError(f"不支持的规则类型: {rule_type}")
+        outbound = _validate_routing_target(outbound or "direct")
+        ip_version = (ip_version or "prefer_ipv4").strip()
+        if ip_version not in _ALLOWED_IP_MODES:
+            raise ValueError(f"无效的 IP 版本策略: {ip_version}")
+        if any(ch in domains for ch in ("\r", "\n", "\x00")):
+            raise ValueError("规则域名包含非法控制字符")
         with self.lock:
             db = self.get_db()
             rules: list[dict[str, Any]] = list(db.get("routing_rules") or [])
@@ -546,11 +654,25 @@ class DataStore:
             db = self.get_db()
             nodes = list(db.get("chain_nodes") or [])
             name = str(node.get("name") or "").strip()
-            if not name:
-                raise ValueError("节点名称不能为空")
+            if not name or len(name) > 64 or any(ch in name for ch in ("\r", "\n", "\t", "\x00")):
+                raise ValueError("节点名称不能为空且不能包含控制字符（最多 64 字符）")
+            ntype = str(node.get("type") or "socks").strip().lower()
+            if ntype not in _ALLOWED_CHAIN_TYPES:
+                raise ValueError(f"不支持的落地节点协议: {ntype}")
+            server = validate_hostname(str(node.get("server") or ""), label="落地服务器地址")
+            try:
+                port = int(node["port"])
+            except (KeyError, TypeError, ValueError) as exc:
+                raise ValueError("落地端口必须是有效数字") from exc
+            if not (1 <= port <= 65535):
+                raise ValueError("落地端口必须在 1-65535 之间")
             node = dict(node)
             node["name"] = name
-            node["port"] = int(node["port"])
+            node["type"] = ntype
+            node["server"] = server
+            node["port"] = port
+            if "sni" in node and node["sni"]:
+                node["sni"] = validate_hostname(str(node["sni"]), label="SNI 域名")
             nodes = [n for n in nodes if n.get("name") != name]
             nodes.append(node)
             db["chain_nodes"] = nodes
@@ -574,10 +696,19 @@ class DataStore:
         return list(self.get_db().get("balancer_groups") or [])
 
     def upsert_balancer_group(self, name: str, strategy: str, nodes: list[str]) -> dict[str, Any]:
+        name = (name or "").strip()
+        if not name or len(name) > 64 or any(ch in name for ch in ("\r", "\n", "\t", "\x00")):
+            raise ValueError("负载均衡分组名称不能为空且不能包含控制字符")
+        strategy = (strategy or "leastPing").strip()
+        if strategy not in _ALLOWED_BALANCER_STRATEGIES:
+            raise ValueError(f"不支持的负载均衡策略: {strategy}")
+        clean_nodes = [str(n).strip() for n in (nodes or []) if str(n).strip() and not any(c in str(n) for c in "\r\n\x00")]
+        if not clean_nodes:
+            raise ValueError("负载均衡分组至少需要选择 1 个节点")
         with self.lock:
             db = self.get_db()
             groups = [g for g in (db.get("balancer_groups") or []) if g.get("name") != name]
-            item = {"name": name, "strategy": strategy or "leastPing", "nodes": list(nodes)}
+            item = {"name": name, "strategy": strategy, "nodes": clean_nodes}
             groups.append(item)
             db["balancer_groups"] = groups
             self.save_db(db)
@@ -599,13 +730,20 @@ class DataStore:
         return dict(db.get("ip_routing") or {"enabled": False, "rules": []})
 
     def set_ip_routing(self, enabled: bool, rules: list[dict[str, str]]) -> dict[str, Any]:
+        cleaned = []
+        for r in rules:
+            if not isinstance(r, dict):
+                continue
+            in_raw = str(r.get("inbound_ip") or "").strip()
+            out_raw = str(r.get("outbound_ip") or "").strip()
+            if not in_raw and not out_raw:
+                continue
+            cleaned.append({
+                "inbound_ip": validate_ip_address(in_raw, label="入站 IP"),
+                "outbound_ip": validate_ip_address(out_raw or in_raw, label="出站 IP"),
+            })
         with self.lock:
             db = self.get_db()
-            cleaned = [
-                {"inbound_ip": str(r["inbound_ip"]).strip(), "outbound_ip": str(r["outbound_ip"]).strip()}
-                for r in rules
-                if r.get("inbound_ip") and r.get("outbound_ip")
-            ]
             db["ip_routing"] = {"enabled": bool(enabled), "rules": cleaned}
             self.save_db(db)
             return db["ip_routing"]
@@ -631,7 +769,10 @@ class DataStore:
         return self._read_text(self.direct_ip_file, "as_is") or "as_is"
 
     def set_direct_ip_version(self, mode: str) -> None:
-        self._write_text(self.direct_ip_file, mode + "\n")
+        m = (mode or "as_is").strip()
+        if m not in _ALLOWED_IP_MODES:
+            raise ValueError(f"无效的直连 IP 策略: {m}")
+        self._write_text(self.direct_ip_file, m + "\n")
 
     def get_telegram_config(self) -> dict[str, Any]:
         default = {
@@ -649,10 +790,28 @@ class DataStore:
         return data
 
     def save_telegram_config(self, cfg: dict[str, Any]) -> dict[str, Any]:
-        current = self.get_telegram_config()
-        current.update(cfg)
-        self._write_json(self.tg_file, current)
-        return current
+        with self.lock:
+            current = self.get_telegram_config()
+            if "enabled" in cfg:
+                current["enabled"] = bool(cfg["enabled"])
+            if "bot_token" in cfg:
+                raw_tok = str(cfg["bot_token"] or "").strip()
+                if raw_tok:
+                    current["bot_token"] = validate_telegram_token(raw_tok, allow_empty=False)
+                elif cfg.get("clear_bot_token"):
+                    current["bot_token"] = ""
+            if "chat_id" in cfg:
+                current["chat_id"] = validate_telegram_chat_id(str(cfg["chat_id"] or ""), allow_empty=True)
+            if "notify_quota_percent" in cfg and cfg["notify_quota_percent"] is not None:
+                current["notify_quota_percent"] = max(1, min(100, int(cfg["notify_quota_percent"])))
+            if "notify_expire_days" in cfg and cfg["notify_expire_days"] is not None:
+                current["notify_expire_days"] = max(0, min(90, int(cfg["notify_expire_days"])))
+            if "daily_report" in cfg:
+                current["daily_report"] = bool(cfg["daily_report"])
+            if "daily_report_hour" in cfg and cfg["daily_report_hour"] is not None:
+                current["daily_report_hour"] = max(0, min(23, int(cfg["daily_report_hour"])))
+            self._write_json(self.tg_file, current)
+            return current
 
     def get_sub_info(self) -> dict[str, Any]:
         raw = self._read_text(self.sub_info_file, "")
@@ -726,3 +885,13 @@ class DataStore:
 
     def save_panel_config(self, cfg: dict[str, Any]) -> None:
         self._write_json(self.panel_file, cfg, mode=0o600)
+
+    def get_clash_api_secret(self) -> str:
+        with self.lock:
+            cfg = self.get_panel_config()
+            sec = str(cfg.get("clash_api_secret") or "").strip()
+            if not sec:
+                sec = secrets.token_hex(24)
+                cfg["clash_api_secret"] = sec
+                self.save_panel_config(cfg)
+            return sec

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import datetime
+import html
 import json
 import os
 import re
@@ -46,13 +47,40 @@ from .sysutils import (
     generate_sni,
     generate_ss2022_password,
     generate_uuid,
+    is_private_or_loopback_ip,
+    validate_date_iso,
     validate_hostname,
     validate_listen_ip,
     validate_safe_token,
     validate_url_path,
+    validate_uuid,
     validate_version_tag,
 )
 from .tasks import TaskLogger, TaskManager
+
+
+def _read_tail_lines(path: Path, lines: int, max_bytes: int = 262144) -> list[str]:
+    """Read only the trailing chunk of a log file so multi-GB logs cannot cause OOM."""
+    with path.open("rb") as f:
+        f.seek(0, os.SEEK_END)
+        size = f.tell()
+        offset = max(0, size - max_bytes)
+        f.seek(offset)
+        raw = f.read()
+    text = raw.decode("utf-8", errors="ignore")
+    arr = text.splitlines()
+    if offset > 0 and arr:
+        arr = arr[1:]
+    return arr[-lines:]
+
+
+def _mask_telegram_config(tg: dict[str, Any]) -> dict[str, Any]:
+    out = dict(tg)
+    tok = str(out.get("bot_token") or "").strip()
+    out["bot_token_configured"] = bool(tok)
+    out["bot_token_masked"] = (tok[:6] + "…" + tok[-4:]) if len(tok) > 12 else ("已配置" if tok else "")
+    out["bot_token"] = ""
+    return out
 
 
 class PanelController:
@@ -180,6 +208,7 @@ class PanelController:
             for inst in item["instances"]:
                 link = self.links.build_instance_link(proto, inst)
                 inst_copy = dict(inst)
+                inst_copy.pop("private_key", None)
                 inst_copy["share_link"] = link
                 inst_copy["user_count"] = len(inst.get("users") or [])
                 inst_list.append(inst_copy)
@@ -224,6 +253,10 @@ class PanelController:
             am = str(cfg["auth_mode"] or "password").strip()
             if am not in ("password", "noauth"):
                 raise ValueError("认证方式仅支持 password 或 noauth")
+            if am == "noauth" and protocol in ("socks", "http"):
+                laddr = str(cfg.get("listen_addr") or "").strip()
+                if not is_private_or_loopback_ip(laddr):
+                    raise ValueError("无认证模式仅允许绑定本机回环 (127.0.0.1 / ::1) 或内网 IP，禁止直接暴露到公网")
             cfg["auth_mode"] = am
         if "method" in cfg:
             allowed_methods = SS2022_METHODS if "ss2022" in protocol else SS_LEGACY_METHODS
@@ -242,8 +275,11 @@ class PanelController:
             ("public_key", "Reality 公钥"),
         ):
             if tkey in cfg:
-                allow_empty = (tkey in ("username", "password") and cfg.get("auth_mode") == "noauth") or tkey == "short_id"
-                cfg[tkey] = validate_safe_token(str(cfg[tkey] or ""), label=label, allow_empty=allow_empty)
+                if tkey == "uuid":
+                    cfg[tkey] = validate_uuid(str(cfg[tkey] or ""), label=label)
+                else:
+                    allow_empty = (tkey in ("username", "password") and cfg.get("auth_mode") == "noauth") or tkey == "short_id"
+                    cfg[tkey] = validate_safe_token(str(cfg[tkey] or ""), label=label, allow_empty=allow_empty)
         return cfg
 
     def submit_install_protocol(self, payload: dict[str, Any]) -> str:
@@ -371,8 +407,9 @@ class PanelController:
 
     # ── 4. Users, Traffic, Expiry & Telegram ─────────────────────────────────
 
-    def list_users_enriched(self) -> dict[str, Any]:
+    def list_users_enriched(self, origin: str = "") -> dict[str, Any]:
         users = self.store.list_users()
+        base = origin.rstrip("/") if origin else ""
         for u in users:
             insts = self.store.get_protocol_instances(u["protocol"])
             u["used_fmt"] = format_bytes(u["used"])
@@ -382,6 +419,12 @@ class PanelController:
             u["share_link"] = self.links.build_instance_link(
                 u["protocol"], insts[0], override_credential=u["uuid"], name_suffix=u["name"]
             ) if insts else ""
+            utok = u.get("sub_token") or ""
+            u["sub_urls"] = {
+                "v2ray": f"{base}/sub/u/{utok}/base64",
+                "clash": f"{base}/sub/u/{utok}/clash",
+                "surge": f"{base}/sub/u/{utok}/surge",
+            } if utok else {}
         return {
             "users": users,
             "multiuser_protocols": [
@@ -391,7 +434,7 @@ class PanelController:
             ],
             "monthly_reset_day": self.store.get_monthly_reset_day(),
             "traffic_interval": self.store.get_traffic_interval(),
-            "telegram": self.store.get_telegram_config(),
+            "telegram": _mask_telegram_config(self.store.get_telegram_config()),
         }
 
     def _reload_core_for_protocol(self, protocol: str) -> None:
@@ -411,8 +454,10 @@ class PanelController:
         cred = str(payload.get("uuid") or "").strip()
         if not cred:
             cred = generate_uuid()
+        else:
+            cred = validate_uuid(cred, label="用户 UUID")
         quota_gb = float(payload.get("quota_gb") or 0)
-        expire_date = str(payload.get("expire_date") or "").strip()
+        expire_date = validate_date_iso(str(payload.get("expire_date") or ""), allow_empty=True)
         routing = str(payload.get("routing") or "default").strip()
         raw_rday = payload.get("reset_day")
         reset_day = int(raw_rday) if (raw_rday is not None and str(raw_rday).strip() != "") else 1
@@ -442,9 +487,13 @@ class PanelController:
         deltas: dict[tuple[str, str], int] = {}
         try:
             url = f"http://127.0.0.1:{SINGBOX_CLASH_API_PORT}/connections"
-            req = urllib.request.Request(url, headers={"Accept": "application/json"})
+            headers = {"Accept": "application/json"}
+            secret = self.store.get_clash_api_secret()
+            if secret:
+                headers["Authorization"] = f"Bearer {secret}"
+            req = urllib.request.Request(url, headers=headers)
             with urllib.request.urlopen(req, timeout=2) as resp:
-                payload = json.loads(resp.read().decode("utf-8"))
+                payload = json.loads(resp.read(4 * 1024 * 1024).decode("utf-8"))
         except Exception:
             return deltas
 
@@ -529,10 +578,10 @@ class PanelController:
                                             u["enabled"] = False
                                             u["quota_exceeded"] = True
                                             reload_secs.add(sec)
-                                            self.send_telegram(f"⚠️ 用户 <b>{uname}</b> ({proto}) 已超出月度配额 ({format_bytes(u['used'])}/{format_bytes(quota)})，已自动暂停")
+                                            self.send_telegram(f"⚠️ 用户 <b>{html.escape(uname)}</b> ({html.escape(proto)}) 已超出月度配额 ({format_bytes(u['used'])}/{format_bytes(quota)})，已自动暂停")
                                         elif pct >= notify_pct and int(u.get("alert_level") or 0) < notify_pct:
                                             u["alert_level"] = notify_pct
-                                            self.send_telegram(f"📊 用户 <b>{uname}</b> ({proto}) 流量已使用 {pct}% ({format_bytes(u['used'])}/{format_bytes(quota)})")
+                                            self.send_telegram(f"📊 用户 <b>{html.escape(uname)}</b> ({html.escape(proto)}) 流量已使用 {pct}% ({format_bytes(u['used'])}/{format_bytes(quota)})")
             if updated:
                 self.store.save_db(db)
 
@@ -617,10 +666,10 @@ class PanelController:
                                 u["enabled"] = False
                                 disabled += 1
                                 reload_sections.add(sec)
-                                self.send_telegram(f"⛔ 用户 <b>{u['name']}</b> ({proto}) 已于 {exp} 到期并自动禁用")
+                                self.send_telegram(f"⛔ 用户 <b>{html.escape(u['name'])}</b> ({html.escape(proto)}) 已于 {html.escape(exp)} 到期并自动禁用")
                             elif diff <= warn_days:
                                 warned += 1
-                                self.send_telegram(f"⏰ 用户 <b>{u['name']}</b> ({proto}) 将在 {diff} 天后 ({exp}) 到期")
+                                self.send_telegram(f"⏰ 用户 <b>{html.escape(u['name'])}</b> ({html.escape(proto)}) 将在 {diff} 天后 ({html.escape(exp)}) 到期")
             if disabled:
                 self.store.save_db(db)
 
@@ -787,13 +836,24 @@ class PanelController:
     def submit_setup_warp_wgcf(self, manual_cfg: dict[str, Any] | None = None) -> str:
         def _job(log: TaskLogger) -> dict[str, Any]:
             if manual_cfg and manual_cfg.get("private_key"):
+                mtu_val = int(manual_cfg.get("mtu") or 1280)
+                if not (1200 <= mtu_val <= 1500):
+                    raise ValueError("WARP MTU 必须在 1200-1500 之间")
+                ep_raw = str(manual_cfg.get("endpoint") or "162.159.192.1:2408").strip()
+                if ":" in ep_raw:
+                    ep_host, ep_port_s = (ep_raw[1:].rsplit("]:", 1) if ep_raw.startswith("[") and "]:" in ep_raw else ep_raw.rsplit(":", 1))
+                    validate_hostname(ep_host, label="WARP Endpoint")
+                    if not (1 <= int(ep_port_s) <= 65535):
+                        raise ValueError("WARP Endpoint 端口必须在 1-65535 之间")
+                else:
+                    validate_hostname(ep_raw, label="WARP Endpoint")
                 wcfg = {
-                    "private_key": manual_cfg["private_key"].strip(),
-                    "public_key": (manual_cfg.get("public_key") or "bmXOC+F1FxEMF9dyiK2H5/1SUtzH0JuVo51h2wPfgyo=").strip(),
-                    "address_v4": (manual_cfg.get("address_v4") or "172.16.0.2/32").strip(),
-                    "address_v6": (manual_cfg.get("address_v6") or "2606:4700:110:8a36:dfab:ef1a:2200:1/128").strip(),
-                    "endpoint": (manual_cfg.get("endpoint") or "162.159.192.1:2408").strip(),
-                    "mtu": int(manual_cfg.get("mtu") or 1280),
+                    "private_key": validate_safe_token(str(manual_cfg["private_key"]), label="WARP PrivateKey"),
+                    "public_key": validate_safe_token(str(manual_cfg.get("public_key") or "bmXOC+F1FxEMF9dyiK2H5/1SUtzH0JuVo51h2wPfgyo="), label="WARP PublicKey"),
+                    "address_v4": validate_safe_token(str(manual_cfg.get("address_v4") or "172.16.0.2/32"), label="WARP IPv4"),
+                    "address_v6": validate_safe_token(str(manual_cfg.get("address_v6") or "2606:4700:110:8a36:dfab:ef1a:2200:1/128"), label="WARP IPv6"),
+                    "endpoint": ep_raw,
+                    "mtu": mtu_val,
                 }
                 self.store.save_warp_config(wcfg)
                 self.store.set_warp_mode("wgcf")
@@ -930,8 +990,7 @@ class PanelController:
 
         if source in file_map and file_map[source].exists():
             try:
-                raw = file_map[source].read_text(encoding="utf-8", errors="ignore").splitlines()
-                content_lines = raw[-lines:]
+                content_lines = _read_tail_lines(file_map[source], lines)
             except OSError as exc:
                 content_lines = [f"读取日志失败: {exc}"]
         elif source in svc_map and shutil.which("journalctl"):

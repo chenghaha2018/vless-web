@@ -4,7 +4,10 @@
    Zero external CDN · Zero emojis · 100% live API telemetry & full 12-module API
    ============================================================================ */
 (() => {
-  const BASE = window.__VLESS_BASE_PATH__ || "";
+  const BASE =
+    document.querySelector('meta[name="vless-base-path"]')?.getAttribute("content") ||
+    window.__VLESS_BASE_PATH__ ||
+    "";
   const THEME_KEY = "vless_console_theme_v4";
   const RAIL_KEY = "vless_console_rail_collapsed";
 
@@ -329,6 +332,32 @@
     $("modal-overlay").classList.remove("hidden");
   }
 
+  const activeQrBlobs = new Set();
+
+  function revokeQrBlobs() {
+    activeQrBlobs.forEach((u) => URL.revokeObjectURL(u));
+    activeQrBlobs.clear();
+  }
+
+  async function loadQrIntoImg(imgEl, text) {
+    if (!imgEl || !text) return;
+    try {
+      const resp = await fetch(`${BASE}/api/qr`, {
+        method: "POST",
+        credentials: "same-origin",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ text }),
+      });
+      if (!resp.ok) return;
+      const blob = await resp.blob();
+      const url = URL.createObjectURL(blob);
+      activeQrBlobs.add(url);
+      imgEl.src = url;
+    } catch {
+      // Ignore transient QR fetch error
+    }
+  }
+
   function closeModal() {
     $("modal-overlay").classList.add("hidden");
     $("modal-body").innerHTML = "";
@@ -339,7 +368,7 @@
     openModal(
       title,
       `<div class="qr-modal-wrap">
-        <div class="qr-surface"><img src="${BASE}/api/qr?text=${encodeURIComponent(link)}" alt="QR Code"></div>
+        <div class="qr-surface"><img id="qr-modal-img" alt="QR Code"></div>
         <div class="copy-box" style="width:100%">
           <input type="text" readonly value="${esc(link)}">
           <button type="button" class="btn btn-primary btn-sm" id="qr-copy-btn">${ICO.copy}<span>复制</span></button>
@@ -347,6 +376,7 @@
       </div>`,
       `<button type="button" class="btn btn-secondary btn-sm" id="qr-close-btn">关闭</button>`
     );
+    loadQrIntoImg($("qr-modal-img"), link);
     $("qr-copy-btn").onclick = (e) => copyText(link, e.currentTarget);
     $("qr-close-btn").onclick = closeModal;
   }
@@ -518,7 +548,7 @@
         return `<div class="field ${wide ? "full" : ""}"><label>${esc(fieldLabels[f])}</label><select name="${f}">${list.map((m) => `<option value="${esc(m)}" ${m === val ? "selected" : ""}>${esc(m)}</option>`).join("")}</select></div>`;
       }
       if (f === "auth_mode") {
-        return `<div class="field"><label>${esc(fieldLabels[f])}</label><select name="${f}"><option value="password" selected>账号密码认证</option><option value="noauth">无认证 (仅限受控内网)</option></select></div>`;
+        return `<div class="field"><label>${esc(fieldLabels[f])}</label><select name="${f}"><option value="password" selected>账号密码认证</option><option value="noauth">无认证 (仅限本机 127.0.0.1 / 内网监听)</option></select></div>`;
       }
       return `<div class="field ${wide ? "full" : ""}"><label>${esc(fieldLabels[f] || f)}</label><input name="${f}" class="mono" value="${esc(val)}" placeholder="自动生成或手动填写"></div>`;
     }).join("");
@@ -949,7 +979,7 @@
                 ${inst.share_link ? `<div class="copy-box"><input type="text" readonly value="${esc(inst.share_link)}"></div>` : ""}
                 ${isOpen && inst.share_link ? `
                   <div class="inline-qr-box">
-                    <div class="qr-surface"><img src="${BASE}/api/qr?text=${encodeURIComponent(inst.share_link)}" alt="Node QR"></div>
+                    <div class="qr-surface"><img data-qr-src="${esc(inst.share_link)}" alt="Node QR"></div>
                     <div style="flex:1;min-width:180px">
                       <div class="section-kicker mono" style="color:var(--accent)">CLIENT PROVISIONING</div>
                       <div style="font-weight:600;margin-bottom:4px">${esc(p.name)} (:${esc(inst.port)})</div>
@@ -999,6 +1029,10 @@
       </div>
     `;
 
+    revokeQrBlobs();
+    document.querySelectorAll("img[data-qr-src]").forEach((img) => {
+      loadQrIntoImg(img, img.dataset.qrSrc);
+    });
     document.querySelectorAll("[data-copy-link]").forEach((b) => {
       b.onclick = (e) => copyText(b.dataset.copyLink, e.currentTarget);
     });
@@ -1169,7 +1203,8 @@
 
               <div class="row-inline hairline-top" style="margin-top:2px;padding-top:10px;gap:6px">
                 ${u.share_link ? `<button type="button" class="btn btn-primary btn-xs" data-uqr="${esc(u.share_link)}" data-utitle="用户 ${esc(u.name)}">${ICO.qr}<span>扫码</span></button>` : ""}
-                ${u.share_link ? `<button type="button" class="btn btn-secondary btn-xs" data-ucopy="${esc(u.share_link)}">${ICO.copy}<span>复制</span></button>` : ""}
+                ${u.share_link ? `<button type="button" class="btn btn-secondary btn-xs" data-ucopy="${esc(u.share_link)}">${ICO.copy}<span>节点</span></button>` : ""}
+                ${u.sub_urls?.v2ray ? `<button type="button" class="btn btn-secondary btn-xs" data-ucopy="${esc(u.sub_urls.v2ray)}" title="仅包含该用户节点的独立隔离订阅链接">${ICO.link}<span>独立订阅</span></button>` : ""}
                 <button type="button" class="btn btn-secondary btn-xs" data-uedit="${idx}">${ICO.edit}<span>编辑</span></button>
                 <button type="button" class="btn btn-secondary btn-xs" data-utoggle="${esc(u.protocol)}|${esc(u.name)}|${u.enabled ? "0" : "1"}">${u.enabled ? "停用" : "启用"}</button>
                 <button type="button" class="btn btn-secondary btn-xs" data-ureset="${esc(u.protocol)}|${esc(u.name)}">清零</button>
@@ -1279,7 +1314,7 @@
                 <div class="field full">
                   <label class="switch-row"><span>启用 Telegram 机器人通知</span><input type="checkbox" name="enabled" ${tg.enabled ? "checked" : ""}></label>
                 </div>
-                <div class="field"><label>Bot Token</label><input name="bot_token" type="text" class="mono" value="${esc(tg.bot_token || "")}"></div>
+                <div class="field"><label>Bot Token</label><input name="bot_token" type="password" class="mono" value="" autocomplete="off" placeholder="${tg.bot_token_configured ? `已配置 (${esc(tg.bot_token_masked || "****")})，留空保持不变` : "123456:ABC..."}"></div>
                 <div class="field"><label>Chat ID</label><input name="chat_id" type="text" class="mono" value="${esc(tg.chat_id || "")}"></div>
                 <div class="field full row-inline" style="justify-content:flex-end">
                   <button type="button" class="btn btn-secondary btn-sm" id="btn-tg-test">测试推送</button>
@@ -1337,8 +1372,13 @@
     $("tg-form").onsubmit = async (e) => {
       e.preventDefault();
       const f = e.target;
-      await api("/api/telegram", { method: "POST", body: { enabled: f.enabled.checked, bot_token: f.bot_token.value.trim(), chat_id: f.chat_id.value.trim() } });
-      toast("Telegram 通知配置已保存");
+      const body = { enabled: f.enabled.checked, chat_id: f.chat_id.value.trim() };
+      if (f.bot_token.value.trim()) body.bot_token = f.bot_token.value.trim();
+      try {
+        await api("/api/telegram", { method: "POST", body });
+        toast("Telegram 通知配置已保存");
+        renderAccessWorkspace();
+      } catch (err) { toast(err.message, "err"); }
     };
     $("btn-tg-test").onclick = async () => {
       try { const r = await api("/api/telegram/test", { method: "POST" }); toast(r.message || "测试消息已发送"); }
@@ -1926,21 +1966,25 @@
             <form id="settings-form" class="form-grid">
               <div class="field"><label>面板标题</label><input name="title" type="text" value="${esc(s.title)}"></div>
               <div class="field"><label>管理员账号</label><input name="username" type="text" value="${esc(s.username)}"></div>
-              <div class="field"><label>新密码 (留空不改)</label><input name="new_password" type="password" placeholder="至少 6 位字符"></div>
+              <div class="field"><label>当前密码 (修改账号/密码必填)</label><input name="current_password" type="password" autocomplete="current-password" placeholder="仅修改账号或密码时填写"></div>
+              <div class="field"><label>新密码 (留空不改)</label><input name="new_password" type="password" autocomplete="new-password" placeholder="至少 8 位字符"></div>
               <div class="field"><label>监听端口</label><input name="port" type="number" class="mono" value="${esc(s.port)}"></div>
+              <div class="field">
+                <label>安全入口路径 (Base Path)</label>
+                <input name="base_path" type="text" class="mono" value="${esc(s.base_path)}">
+              </div>
               <div class="field full">
                 <label>对外节点连接地址（域名 / IPv6 / IPv4；留空自动探测）</label>
                 <input name="node_address" type="text" class="mono" value="${esc(s.node_address || "")}" placeholder="例如 node.example.com">
-              </div>
-              <div class="field full">
-                <label>安全入口路径 (Base Path)</label>
-                <input name="base_path" type="text" class="mono" value="${esc(s.base_path)}">
               </div>
               <div class="field full">
                 <label class="switch-row"><span>启用面板 HTTPS 加密监听</span><input type="checkbox" name="tls_enabled" ${s.tls_enabled ? "checked" : ""}></label>
               </div>
               <div class="field"><label>证书路径 (.crt)</label><input name="tls_cert" type="text" class="mono" value="${esc(s.tls_cert || "/etc/vless-reality/certs/server.crt")}"></div>
               <div class="field"><label>私钥路径 (.key)</label><input name="tls_key" type="text" class="mono" value="${esc(s.tls_key || "/etc/vless-reality/certs/server.key")}"></div>
+              <div class="field full">
+                <label class="switch-row"><span>信任本机反代 X-Forwarded-* 头（仅在 Nginx/Caddy 反代后开启）</span><input type="checkbox" name="trust_proxy_headers" ${s.trust_proxy_headers ? "checked" : ""}></label>
+              </div>
               <div class="field full" style="margin-top:4px">
                 <button type="submit" class="btn btn-primary btn-block">保存安全设置</button>
               </div>
@@ -1993,6 +2037,7 @@
           body: {
             title: f.title.value.trim(),
             username: f.username.value.trim(),
+            current_password: f.current_password.value,
             new_password: f.new_password.value,
             port: Number(f.port.value),
             node_address: f.node_address.value.trim(),
@@ -2000,6 +2045,7 @@
             tls_enabled: f.tls_enabled.checked,
             tls_cert: f.tls_cert.value.trim(),
             tls_key: f.tls_key.value.trim(),
+            trust_proxy_headers: f.trust_proxy_headers.checked,
           },
         });
         toast(r.message || "安全设置已保存");

@@ -8,13 +8,15 @@ import hmac
 import json
 import re
 import secrets
+import ssl
 import threading
 import time
+from pathlib import Path
 from typing import Any
 
 from .config import DEFAULT_PANEL_PORT
 from .storage import DataStore
-from .sysutils import validate_hostname
+from .sysutils import normalize_rate_limit_key, validate_hostname
 
 _RE_BASE_PATH = re.compile(r"^(/[A-Za-z0-9._-]{1,64})*$")
 
@@ -44,7 +46,9 @@ class AuthManager:
     COOKIE_NAME = "vless_web_session"
     SESSION_TTL = 7 * 86400
     MAX_FAILURES = 5
+    GLOBAL_MAX_FAILURES = 20
     LOCKOUT_SECONDS = 300
+    MIN_PASSWORD_LEN = 8
 
     def __init__(self, store: DataStore, init_overrides: dict[str, Any] | None = None):
         self.store = store
@@ -95,9 +99,15 @@ class AuthManager:
                 cfg["title"] = "VLESS-Web 节点管理面板"
                 changed = True
 
+            if "trust_proxy_headers" not in cfg:
+                cfg["trust_proxy_headers"] = False
+                changed = True
+
             if overrides.get("force_reset_password"):
                 plain = overrides["force_reset_password"]
                 cfg["password_hash"] = hash_password(plain)
+                # Always rotate session signing key so all prior sessions are immediately revoked
+                cfg["secret_key"] = secrets.token_hex(32)
                 self.initial_credentials = {"username": cfg["username"], "password": plain}
                 changed = True
 
@@ -128,19 +138,41 @@ class AuthManager:
             "tls_key": cfg.get("tls_key", ""),
             "title": cfg.get("title", "VLESS-Web 节点管理面板"),
             "node_address": cfg.get("node_address", ""),
+            "trust_proxy_headers": bool(cfg.get("trust_proxy_headers", False)),
         }
+
+    def revoke_all_sessions(self) -> None:
+        with self._lock:
+            cfg = self.store.get_panel_config()
+            cfg["secret_key"] = secrets.token_hex(32)
+            self.store.save_panel_config(cfg)
 
     def update_settings(self, updates: dict[str, Any]) -> dict[str, Any]:
         with self._lock:
             cfg = self.store.get_panel_config()
-            if "username" in updates and str(updates["username"]).strip():
-                cfg["username"] = str(updates["username"]).strip()
-            if "new_password" in updates and str(updates["new_password"]).strip():
-                new_pw = str(updates["new_password"]).strip()
-                if len(new_pw) < 6:
-                    raise ValueError("密码长度不能少于 6 位")
+            cur_username = str(cfg.get("username", "admin"))
+            new_username = str(updates.get("username") or "").strip() if "username" in updates else ""
+            new_pw = str(updates.get("new_password") or "").strip() if "new_password" in updates else ""
+            changing_username = bool(new_username and new_username != cur_username)
+            changing_password = bool(new_pw)
+
+            if changing_username or changing_password:
+                cur_pw = str(updates.get("current_password") or "")
+                if not cur_pw or not verify_password(cur_pw, cfg.get("password_hash", "")):
+                    raise ValueError("修改管理员账号或密码必须验证当前密码")
+
+            if changing_username:
+                if not re.fullmatch(r"[A-Za-z0-9._-]{2,48}", new_username):
+                    raise ValueError("管理员账号仅支持 2-48 位字母、数字、点、下划线或短横线")
+                cfg["username"] = new_username
+                cfg["secret_key"] = secrets.token_hex(32)
+
+            if changing_password:
+                if len(new_pw) < self.MIN_PASSWORD_LEN:
+                    raise ValueError(f"密码长度不能少于 {self.MIN_PASSWORD_LEN} 位")
                 cfg["password_hash"] = hash_password(new_pw)
                 cfg["secret_key"] = secrets.token_hex(32)
+
             if "port" in updates and updates["port"]:
                 port = int(updates["port"])
                 if not (1 <= port <= 65535):
@@ -149,25 +181,47 @@ class AuthManager:
             if "base_path" in updates and updates["base_path"] is not None:
                 cfg["base_path"] = self.normalize_base_path(str(updates["base_path"]))
             if "title" in updates and str(updates["title"]).strip():
-                cfg["title"] = str(updates["title"]).strip()
-            if "tls_enabled" in updates:
-                cfg["tls_enabled"] = bool(updates["tls_enabled"])
+                cfg["title"] = str(updates["title"]).strip()[:80]
+            if "trust_proxy_headers" in updates:
+                cfg["trust_proxy_headers"] = bool(updates["trust_proxy_headers"])
+
+            next_tls_enabled = bool(updates["tls_enabled"]) if "tls_enabled" in updates else bool(cfg.get("tls_enabled", False))
+            next_tls_cert = cfg.get("tls_cert", "")
+            next_tls_key = cfg.get("tls_key", "")
             if "tls_cert" in updates:
                 tc = str(updates["tls_cert"]).strip()
                 if any(ch in tc for ch in ("\r", "\n", "\x00")):
                     raise ValueError("证书路径包含非法字符")
-                cfg["tls_cert"] = tc
+                next_tls_cert = tc
             if "tls_key" in updates:
                 tk = str(updates["tls_key"]).strip()
                 if any(ch in tk for ch in ("\r", "\n", "\x00")):
                     raise ValueError("私钥路径包含非法字符")
-                cfg["tls_key"] = tk
+                next_tls_key = tk
+
+            if next_tls_enabled and not self.store.demo_mode:
+                if not next_tls_cert or not next_tls_key:
+                    raise ValueError("启用 HTTPS 必须指定证书路径与私钥路径")
+                cp, kp = Path(next_tls_cert), Path(next_tls_key)
+                if not cp.is_file() or not kp.is_file():
+                    raise ValueError("指定的 TLS 证书或私钥文件不存在，拒绝启用 HTTPS")
+                try:
+                    test_ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+                    test_ctx.load_cert_chain(certfile=str(cp), keyfile=str(kp))
+                except (ssl.SSLError, OSError) as exc:
+                    raise ValueError(f"TLS 证书与私钥校验失败: {exc}") from exc
+
+            cfg["tls_enabled"] = next_tls_enabled
+            cfg["tls_cert"] = next_tls_cert
+            cfg["tls_key"] = next_tls_key
+
             if "node_address" in updates:
                 cfg["node_address"] = validate_hostname(str(updates["node_address"]).strip(), label="节点连接地址", allow_empty=True)
             self.store.save_panel_config(cfg)
             return self.get_public_settings()
 
     def is_rate_limited(self, client_ip: str) -> tuple[bool, int]:
+        key = normalize_rate_limit_key(client_ip)
         with self._lock:
             now = time.time()
             if len(self._failures) > 512:
@@ -176,35 +230,41 @@ class AuthManager:
                     for k, v in self._failures.items()
                 }
                 self._failures = {k: v for k, v in self._failures.items() if v}
-            attempts = [t for t in self._failures.get(client_ip, []) if now - t < self.LOCKOUT_SECONDS]
-            if attempts:
-                self._failures[client_ip] = attempts
-            else:
-                self._failures.pop(client_ip, None)
-            if len(attempts) >= self.MAX_FAILURES:
-                wait = int(self.LOCKOUT_SECONDS - (now - attempts[0])) + 1
-                return True, max(1, wait)
+
+            for bucket_key, limit in ((key, self.MAX_FAILURES), ("__global__", self.GLOBAL_MAX_FAILURES)):
+                attempts = [t for t in self._failures.get(bucket_key, []) if now - t < self.LOCKOUT_SECONDS]
+                if attempts:
+                    self._failures[bucket_key] = attempts
+                else:
+                    self._failures.pop(bucket_key, None)
+                if len(attempts) >= limit:
+                    wait = int(self.LOCKOUT_SECONDS - (now - attempts[0])) + 1
+                    return True, max(1, wait)
             return False, 0
 
     def record_failure(self, client_ip: str) -> None:
+        key = normalize_rate_limit_key(client_ip)
         with self._lock:
             now = time.time()
-            attempts = [t for t in self._failures.get(client_ip, []) if now - t < self.LOCKOUT_SECONDS]
-            attempts.append(now)
-            self._failures[client_ip] = attempts
+            for bucket_key in (key, "__global__"):
+                attempts = [t for t in self._failures.get(bucket_key, []) if now - t < self.LOCKOUT_SECONDS]
+                attempts.append(now)
+                self._failures[bucket_key] = attempts
 
     def clear_failures(self, client_ip: str) -> None:
+        key = normalize_rate_limit_key(client_ip)
         with self._lock:
-            self._failures.pop(client_ip, None)
+            self._failures.pop(key, None)
 
     def authenticate(self, username: str, password: str, client_ip: str) -> tuple[bool, str, str]:
         limited, wait = self.is_rate_limited(client_ip)
         if limited:
             return False, f"登录失败次数过多，请 {wait} 秒后再试", ""
         cfg = self.store.get_panel_config()
-        if hmac.compare_digest(username.strip(), cfg.get("username", "admin")) and verify_password(
-            password, cfg.get("password_hash", "")
-        ):
+        # Evaluate both checks unconditionally to eliminate PBKDF2 username timing oracle
+        user_ok = hmac.compare_digest(username.strip(), cfg.get("username", "admin"))
+        pass_ok = verify_password(password, cfg.get("password_hash", ""))
+        if user_ok and pass_ok:
             self.clear_failures(client_ip)
             token = self.create_token(cfg["username"])
             return True, "登录成功", token

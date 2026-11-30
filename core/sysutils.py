@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import collections
+import datetime
 import ipaddress
 import math
 import os
@@ -186,6 +187,8 @@ _RE_EMAIL = re.compile(r"^[A-Za-z0-9._%+-]{1,64}@[A-Za-z0-9.-]{1,189}\.[A-Za-z]{
 _RE_SAFE_TOKEN = re.compile(r"^[A-Za-z0-9._:@+/=^~!#%*?-]{1,256}$")
 _RE_SAFE_PATH = re.compile(r"^/[A-Za-z0-9._~:/?#\[\]@!$&'()*+,;=%-]{0,255}$")
 _RE_VERSION = re.compile(r"^[A-Za-z0-9._-]{1,32}$")
+_RE_TG_TOKEN = re.compile(r"^\d{3,16}:[A-Za-z0-9_-]{3,128}$")
+_RE_TG_CHAT = re.compile(r"^(?:-?\d{1,24}|@[A-Za-z0-9_]{3,64})$")
 
 
 def validate_hostname(value: str, label: str = "域名", allow_empty: bool = False) -> str:
@@ -204,11 +207,93 @@ def validate_hostname(value: str, label: str = "域名", allow_empty: bool = Fal
     return v
 
 
-def validate_email(value: str) -> str:
+def validate_email(value: str, allow_empty: bool = False) -> str:
     v = (value or "").strip()
-    if not v or not _RE_EMAIL.fullmatch(v):
+    if not v:
+        if allow_empty:
+            return ""
+        raise ValueError("邮箱地址不能为空")
+    if not _RE_EMAIL.fullmatch(v):
         raise ValueError("邮箱地址格式无效")
     return v
+
+
+def validate_uuid(value: str, label: str = "UUID") -> str:
+    v = (value or "").strip()
+    if not v:
+        raise ValueError(f"{label}不能为空")
+    try:
+        return str(uuid.UUID(v))
+    except (ValueError, AttributeError) as exc:
+        raise ValueError(f"{label}格式无效（必须是标准 UUID）") from exc
+
+
+def validate_date_iso(value: str, allow_empty: bool = True) -> str:
+    v = (value or "").strip()
+    if not v:
+        if allow_empty:
+            return ""
+        raise ValueError("日期不能为空")
+    try:
+        return datetime.date.fromisoformat(v).isoformat()
+    except ValueError as exc:
+        raise ValueError("日期格式无效（应为 YYYY-MM-DD）") from exc
+
+
+def validate_ip_address(value: str, label: str = "IP 地址") -> str:
+    v = (value or "").strip().strip("[]")
+    if not v:
+        raise ValueError(f"{label}不能为空")
+    try:
+        return str(ipaddress.ip_address(v))
+    except ValueError as exc:
+        raise ValueError(f"{label}格式无效（必须是合法的 IPv4 或 IPv6）") from exc
+
+
+def is_private_or_loopback_ip(value: str) -> bool:
+    v = (value or "").strip().strip("[]")
+    if not v:
+        return False
+    try:
+        ip = ipaddress.ip_address(v)
+        return bool(ip.is_loopback or ip.is_private or ip.is_link_local)
+    except ValueError:
+        return False
+
+
+def validate_telegram_token(value: str, allow_empty: bool = True) -> str:
+    v = (value or "").strip()
+    if not v:
+        if allow_empty:
+            return ""
+        raise ValueError("Telegram Bot Token 不能为空")
+    if not _RE_TG_TOKEN.fullmatch(v):
+        raise ValueError("Telegram Bot Token 格式无效")
+    return v
+
+
+def validate_telegram_chat_id(value: str, allow_empty: bool = True) -> str:
+    v = (value or "").strip()
+    if not v:
+        if allow_empty:
+            return ""
+        raise ValueError("Telegram Chat ID 不能为空")
+    if not _RE_TG_CHAT.fullmatch(v):
+        raise ValueError("Telegram Chat ID 格式无效")
+    return v
+
+
+def normalize_rate_limit_key(client_ip: str) -> str:
+    raw = (client_ip or "unknown").strip().strip("[]")
+    try:
+        ip = ipaddress.ip_address(raw)
+        if isinstance(ip, ipaddress.IPv6Address):
+            if ip.ipv4_mapped:
+                return str(ip.ipv4_mapped)
+            return str(ipaddress.IPv6Network(f"{ip}/64", strict=False))
+        return str(ip)
+    except ValueError:
+        return raw[:64] or "unknown"
 
 
 def validate_safe_token(value: str, label: str = "参数", allow_empty: bool = False) -> str:
@@ -450,10 +535,10 @@ class SystemHelper:
         except Exception as exc:
             return 1, "", str(exc)
 
-    def http_get_text(self, url: str, timeout: int = 6) -> str:
-        req = urllib.request.Request(url, headers={"User-Agent": "VLESS-Web/2.0"})
+    def http_get_text(self, url: str, timeout: int = 6, max_bytes: int = 65536) -> str:
+        req = urllib.request.Request(url, headers={"User-Agent": "VLESS-Web/3.1"})
         with urllib.request.urlopen(req, timeout=timeout) as resp:
-            return resp.read().decode("utf-8", errors="ignore").strip()
+            return resp.read(max_bytes).decode("utf-8", errors="ignore").strip()
 
     def get_public_ips(self, force: bool = False) -> dict[str, Any]:
         now = time.time()
