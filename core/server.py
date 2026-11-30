@@ -137,11 +137,17 @@ class PanelRequestHandler(BaseHTTPRequestHandler):
 
     def _client_ip(self) -> str:
         peer = self.client_address[0] if self.client_address else "unknown"
-        # Only trust X-Forwarded-For when explicitly configured behind a local reverse proxy
+        # Only trust proxy headers when explicitly configured behind a local reverse proxy.
+        # Prefer X-Real-IP, or the rightmost X-Forwarded-For hop appended by the local proxy (not client-spoofable leftmost).
         if self._trust_proxy():
+            xri = (self.headers.get("X-Real-IP") or "").strip()
+            if xri:
+                return xri
             xff = self.headers.get("X-Forwarded-For", "")
             if xff:
-                return xff.split(",")[0].strip()
+                hops = [h.strip() for h in xff.split(",") if h.strip()]
+                if hops:
+                    return hops[-1]
         return peer
 
     def _base_path(self) -> str:
@@ -244,24 +250,29 @@ class PanelRequestHandler(BaseHTTPRequestHandler):
     def _send_error_json(self, status: int, message: str) -> None:
         self._send_json({"ok": False, "error": message}, status=status)
 
-    def _get_session_user(self) -> str | None:
+    def _get_session_token(self) -> str:
         raw_cookie = self.headers.get("Cookie", "")
         if raw_cookie:
             jar = http.cookies.SimpleCookie()
             try:
                 jar.load(raw_cookie)
                 morsel = jar.get(AuthManager.COOKIE_NAME)
-                if morsel:
-                    payload = self.server.auth.verify_token(morsel.value)
-                    if payload:
-                        return str(payload.get("u"))
+                if morsel and morsel.value:
+                    return morsel.value
             except Exception:
                 pass
         auth_hdr = self.headers.get("Authorization", "")
         if auth_hdr.startswith("Bearer "):
-            payload = self.server.auth.verify_token(auth_hdr[7:].strip())
-            if payload:
-                return str(payload.get("u"))
+            return auth_hdr[7:].strip()
+        return ""
+
+    def _get_session_user(self) -> str | None:
+        tok = self._get_session_token()
+        if not tok:
+            return None
+        payload = self.server.auth.verify_token(tok)
+        if payload:
+            return str(payload.get("u"))
         return None
 
     def _require_auth(self) -> str | None:
@@ -370,8 +381,9 @@ class PanelRequestHandler(BaseHTTPRequestHandler):
                 return
 
             if rel_path == "/api/auth/logout" and method == "POST":
-                if self._get_session_user():
-                    self.server.auth.revoke_all_sessions()
+                raw_tok = self._get_session_token()
+                if raw_tok:
+                    self.server.auth.revoke_token(raw_tok)
                 cookie = f"{AuthManager.COOKIE_NAME}=; Path={cookie_path}; HttpOnly; SameSite=Strict; Max-Age=0"
                 if is_tls:
                     cookie += "; Secure"
@@ -396,6 +408,11 @@ class PanelRequestHandler(BaseHTTPRequestHandler):
     # ── Subscription HTTP Handler ────────────────────────────────────────────
 
     def _handle_subscription_get(self, rel_path: str) -> None:
+        client_ip = self._client_ip()
+        if self.server.auth.check_and_record_sub_failure(client_ip, record=False):
+            self._send_bytes(429, b"Too Many Requests", "text/plain; charset=utf-8")
+            return
+
         parts = [p for p in rel_path.strip("/").split("/") if p]
         # Isolated per-user route: /sub/u/<user_sub_token>/<fmt>
         # Admin master route:      /sub/<SUB_UUID>/<fmt>
@@ -414,6 +431,7 @@ class PanelRequestHandler(BaseHTTPRequestHandler):
             fmt = parts[3]
             user_obj = self.server.store.find_user_by_sub_token(user_token)
             if not user_obj or not user_obj.get("enabled", True):
+                self.server.auth.check_and_record_sub_failure(client_ip, record=True)
                 self._send_bytes(403, b"Invalid or disabled user subscription token", "text/plain; charset=utf-8")
                 return
             username = user_obj["name"]
@@ -421,10 +439,12 @@ class PanelRequestHandler(BaseHTTPRequestHandler):
         else:
             sub_uuid = parts[1]
             expected_uuid = self.server.store.get_sub_info().get("SUB_UUID", "")
-            if not expected_uuid or not hmac.compare_digest(sub_uuid, expected_uuid):
+            if not expected_uuid or not hmac.compare_digest(sub_uuid.encode("utf-8"), expected_uuid.encode("utf-8")):
+                self.server.auth.check_and_record_sub_failure(client_ip, record=True)
                 self._send_bytes(403, b"Invalid subscription token", "text/plain; charset=utf-8")
                 return
             if len(parts) >= 5 and parts[2] == "user":
+                self.server.auth.check_and_record_sub_failure(client_ip, record=True)
                 self._send_bytes(403, b"Use isolated per-user subscription token (/sub/u/<token>/<fmt>)", "text/plain; charset=utf-8")
                 return
             fmt = parts[2]
@@ -545,9 +565,25 @@ class PanelRequestHandler(BaseHTTPRequestHandler):
             return
         if path == "/api/config/raw":
             target = (qs.get("file") or ["singbox"])[0]
+            reveal = (qs.get("reveal") or ["0"])[0] in ("1", "true")
             fpath = self.server.store.cfg_dir / ("config.json" if target == "xray" else ("db.json" if target == "db" else "singbox.json"))
             text = fpath.read_text(encoding="utf-8", errors="ignore") if fpath.exists() else "{}"
-            self._send_json({"ok": True, "data": {"file": fpath.name, "content": text}})
+            if not reveal:
+                try:
+                    parsed_cfg = json.loads(text)
+                    secret_keys = {"private_key", "privateKey", "secret", "secretKey", "password", "clash_api_secret", "bot_token"}
+
+                    def _redact(obj: Any) -> Any:
+                        if isinstance(obj, dict):
+                            return {k: ("***REDACTED***" if (k in secret_keys and v) else _redact(v)) for k, v in obj.items()}
+                        if isinstance(obj, list):
+                            return [_redact(i) for i in obj]
+                        return obj
+
+                    text = json.dumps(_redact(parsed_cfg), ensure_ascii=False, indent=2)
+                except Exception:
+                    pass
+            self._send_json({"ok": True, "data": {"file": fpath.name, "content": text, "redacted": not reveal}})
             return
 
         self._send_error_json(404, f"未知接口: {path}")

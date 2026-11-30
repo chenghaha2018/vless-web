@@ -24,6 +24,8 @@ from .tasks import TaskLogger
 _MAX_DOWNLOAD_BYTES = 256 * 1024 * 1024
 _MAX_EXTRACT_BYTES = 512 * 1024 * 1024
 _MAX_EXTRACT_FILES = 500
+_ACME_SH_VERSION = "3.1.7"
+_ACME_SH_SCRIPT_SHA256 = "35bf6b947478666be137f938f77c5089954f120798220e6fff390949c5ea5692"
 
 
 def _sha256_file(path: Path) -> str:
@@ -235,13 +237,14 @@ class BinaryInstaller:
     def _verify_integrity(self, pkg: Path, expected_sha256: str, used_mirror: bool, label: str, log: TaskLogger) -> None:
         actual = _sha256_file(pkg)
         if expected_sha256:
-            if not hmac.compare_digest(actual, expected_sha256.lower()):
+            if not hmac.compare_digest(actual.encode("ascii"), expected_sha256.lower().encode("ascii")):
                 raise RuntimeError(f"{label} SHA-256 完整性校验失败（期望 {expected_sha256[:16]}...，实际 {actual[:16]}...），已中止安装")
             log.ok(f"{label} SHA-256 完整性校验通过 ({actual[:16]}...)")
-        elif used_mirror:
-            raise RuntimeError(f"无法获取官方 SHA-256 摘要，拒绝安装来自第三方镜像的 {label}")
-        else:
-            log.warn(f"未获取到 {label} 上游 SHA-256 摘要，已完成直连官方 HTTPS 下载 ({actual[:16]}...)")
+            return
+        if not used_mirror and os.environ.get("VLESS_ALLOW_UNVERIFIED_DOWNLOAD") == "1":
+            log.warn(f"已按环境变量显式放行未校验直连包: {label} ({actual[:16]}...)")
+            return
+        raise RuntimeError(f"无法获取官方 SHA-256 摘要，已按 fail-closed 策略拒绝安装 {label}")
 
     def install_xray(self, log: TaskLogger, version: str = "", channel: str = "stable") -> str:
         if self.sys.demo_mode:
@@ -368,16 +371,26 @@ class BinaryInstaller:
 
         acme = Path.home() / ".acme.sh" / "acme.sh"
         if not acme.exists():
-            log.info("正在安装 acme.sh ...")
+            log.info(f"正在安装固定版本 acme.sh v{_ACME_SH_VERSION}（含 SHA-256 校验）...")
+            acme_url = f"https://github.com/acmesh-official/acme.sh/archive/refs/tags/{_ACME_SH_VERSION}.tar.gz"
             with tempfile.TemporaryDirectory() as td:
-                installer_script = Path(td) / "get-acme.sh"
-                req = urllib.request.Request("https://get.acme.sh", headers={"User-Agent": "VLESS-Web/3.1"})
-                with urllib.request.urlopen(req, timeout=30) as resp:
-                    installer_script.write_bytes(resp.read(2 * 1024 * 1024))
-                install_cmd = ["sh", str(installer_script)]
+                tdp = Path(td)
+                pkg = tdp / "acme.tar.gz"
+                ok_dl, _ = self._download_with_mirrors(acme_url, pkg, log)
+                if not ok_dl:
+                    raise RuntimeError(f"acme.sh v{_ACME_SH_VERSION} 归档下载失败")
+                _safe_extract_tar(pkg, "r:gz", tdp)
+                acme_src = next((p for p in tdp.rglob("acme.sh") if p.is_file()), None)
+                if not acme_src:
+                    raise RuntimeError("acme.sh 压缩包结构异常，未找到主脚本")
+                actual_sha = _sha256_file(acme_src)
+                if not hmac.compare_digest(actual_sha.encode("ascii"), _ACME_SH_SCRIPT_SHA256.encode("ascii")):
+                    raise RuntimeError(f"acme.sh 主脚本 SHA-256 校验失败 ({actual_sha[:16]}...)，已中止安装")
+                log.ok(f"acme.sh v{_ACME_SH_VERSION} SHA-256 校验通过 ({actual_sha[:16]}...)")
+                install_cmd = ["sh", str(acme_src), "--install", "--home", str(acme.parent)]
                 if email:
-                    install_cmd.append(f"email={email}")
-                rc, out, err = self.sys.run_cmd(install_cmd, timeout=90)
+                    install_cmd.extend(["--accountemail", email])
+                rc, out, err = self.sys.run_cmd(install_cmd, timeout=90, cwd=acme_src.parent)
             if rc != 0 or not acme.exists():
                 raise RuntimeError(f"acme.sh 安装失败: {err or out}")
 

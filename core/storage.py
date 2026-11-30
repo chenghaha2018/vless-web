@@ -439,10 +439,11 @@ class DataStore:
     def find_user_by_sub_token(self, token: str) -> dict[str, Any] | None:
         if not token or len(token) < 12:
             return None
+        tok_bytes = token.encode("utf-8")
         matched: dict[str, Any] | None = None
         for u in self.list_users():
             utok = u.get("sub_token") or ""
-            if utok and hmac.compare_digest(token, utok):
+            if utok and hmac.compare_digest(tok_bytes, utok.encode("utf-8")):
                 matched = u
         return matched
 

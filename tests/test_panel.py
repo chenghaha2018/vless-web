@@ -583,29 +583,88 @@ def test_security_hardening() -> None:
         )
         assert st == 200 and json.loads(parse_r)["data"]["nodes"][0]["insecure"] is False
 
-        # 13. Supply-chain integrity: no silent third-party mirrors & SHA-256 mismatch rejected
+        # 13. Supply-chain integrity: no silent third-party mirrors & fail-closed SHA-256 verification
         assert GITHUB_MIRRORS == [""]
         inst_helper = BinaryInstaller(store, sys_h)
         dummy_pkg = Path(td) / "dummy.bin"
         dummy_pkg.write_bytes(b"binary-content-check")
         tlog = TaskLogger(tasks, "t0")
-        try:
-            inst_helper._verify_integrity(dummy_pkg, "0" * 64, False, "test-bin", tlog)
-            raise AssertionError("SHA-256 mismatch should fail")
-        except RuntimeError:
-            pass
-        try:
-            inst_helper._verify_integrity(dummy_pkg, "", True, "test-bin", tlog)
-            raise AssertionError("Mirror download without SHA-256 should fail")
-        except RuntimeError:
-            pass
+        for expected_sha, used_mir in (("0" * 64, False), ("", True), ("", False)):
+            try:
+                inst_helper._verify_integrity(dummy_pkg, expected_sha, used_mir, "test-bin", tlog)
+                raise AssertionError(f"Expected fail-closed rejection for sha={expected_sha!r}, mirror={used_mir}")
+            except RuntimeError:
+                pass
 
-        # 14. Tail log reader handles bounded slices safely
+        # 14. Tail log reader & /api/config/raw default secret redaction
         big_log = Path(td) / "sample.log"
         big_log.write_text("\n".join(f"line-{i}" for i in range(500)) + "\n", encoding="utf-8")
         assert _read_tail_lines(big_log, 5) == ["line-495", "line-496", "line-497", "line-498", "line-499"]
+        ctrl.gen.generate_singbox_config()
+        st, _, raw_cfg = _http_call(srv, "GET", "/sec-audit/api/config/raw?file=singbox", cookies=cookies)
+        raw_json = json.loads(raw_cfg)["data"]
+        assert st == 200 and raw_json["redacted"] is True and "***REDACTED***" in raw_json["content"]
+        assert store.get_clash_api_secret() not in raw_json["content"]
 
-        # 15. Password change requires current_password & min length 8; logout & CLI reset revoke old tokens
+        # 14b. Non-ASCII username & non-ASCII sub token return clean 401/403 (never 500)
+        st, _, _ = _http_call(
+            srv, "POST", "/sec-audit/api/auth/login",
+            body={"username": "管理员中文", "password": "wrong"},
+            peer_ip="198.51.100.61",
+        )
+        assert st == 401
+        st, _, _ = _http_call(srv, "GET", "/sub/%E4%B8%AD%E6%96%87/base64", peer_ip="198.51.100.62")
+        assert st == 403
+
+        # 14c. /sub/ invalid token probing hits 429 rate limit
+        for _ in range(20):
+            st, _, _ = _http_call(srv, "GET", "/sub/bad-token-probe/base64", peer_ip="198.51.100.63")
+            assert st == 403
+        st, _, _ = _http_call(srv, "GET", "/sub/bad-token-probe/base64", peer_ip="198.51.100.63")
+        assert st == 429
+
+        # 14d. No global lockout DoS: 25 failures across 5 IPs do NOT lock out real admin from another IP
+        for ip_idx in range(5):
+            for att in range(5):
+                st, _, _ = _http_call(
+                    srv, "POST", "/sec-audit/api/auth/login",
+                    body={"username": "admin", "password": f"brute-{att}"},
+                    peer_ip=f"198.51.100.{100 + ip_idx}",
+                )
+                assert st == 401
+        cookies_admin2: dict[str, str] = {}
+        st, _, _ = _http_call(
+            srv, "POST", "/sec-audit/api/auth/login",
+            body={"username": "admin", "password": "StrongPassword!2026"},
+            cookies=cookies_admin2,
+            peer_ip="198.51.100.200",
+        )
+        assert st == 200
+
+        # 14e. Settings supports changing listen host & rightmost XFF under trust_proxy_headers=True
+        st, _, h_res = _http_call(
+            srv, "POST", "/sec-audit/api/settings",
+            body={"host": "127.0.0.1", "trust_proxy_headers": True},
+            cookies=cookies_admin2,
+        )
+        assert st == 200 and json.loads(h_res)["data"]["host"] == "127.0.0.1"
+        for i in range(5):
+            st, _, _ = _http_call(
+                srv, "POST", "/sec-audit/api/auth/login",
+                body={"username": "admin", "password": f"spoof-{i}"},
+                extra_headers={"X-Forwarded-For": f"10.0.0.{i + 1}, 203.0.113.99"},
+                peer_ip="127.0.0.1",
+            )
+            assert st == 401
+        st, _, xff_locked = _http_call(
+            srv, "POST", "/sec-audit/api/auth/login",
+            body={"username": "admin", "password": "StrongPassword!2026"},
+            extra_headers={"X-Forwarded-For": "10.0.0.250, 203.0.113.99"},
+            peer_ip="127.0.0.1",
+        )
+        assert st == 401 and "登录失败次数过多" in xff_locked.decode("utf-8")
+
+        # 15. Password change requires current_password & min length 8; per-session logout revokes only self; CLI reset revokes all
         st, _, _ = _http_call(
             srv, "POST", "/sec-audit/api/settings",
             body={"new_password": "NewStrongPassword!99"},
@@ -622,23 +681,37 @@ def test_security_hardening() -> None:
         copied_cookies = dict(cookies)
         st, _, _ = _http_call(srv, "POST", "/sec-audit/api/auth/logout", body={}, cookies=cookies)
         assert st == 200
+        # Logged-out token is revoked, while separate admin2 session stays valid!
         st, _, _ = _http_call(srv, "GET", "/sec-audit/api/dashboard", cookies=copied_cookies)
         assert st == 401
+        st, _, _ = _http_call(srv, "GET", "/sec-audit/api/dashboard", cookies=cookies_admin2)
+        assert st == 200
 
-        # Re-login then verify CLI force_reset_password immediately invalidates existing session
-        cookies2: dict[str, str] = {}
+        # Legacy PBKDF2 hash transparently upgrades to scrypt on successful login
+        import hashlib as _hl
+        legacy_salt = "0123456789abcdef0123456789abcdef"
+        legacy_dk = _hl.pbkdf2_hmac("sha256", b"LegacyPass!2026", legacy_salt.encode(), 120_000)
+        cfg_tmp = store.get_panel_config()
+        cfg_tmp["password_hash"] = f"pbkdf2_sha256$120000${legacy_salt}${base64.b64encode(legacy_dk).decode('ascii')}"
+        store.save_panel_config(cfg_tmp)
+        cookies_upg: dict[str, str] = {}
         st, _, _ = _http_call(
             srv, "POST", "/sec-audit/api/auth/login",
-            body={"username": "admin", "password": "StrongPassword!2026"},
-            cookies=cookies2,
-            peer_ip="198.51.100.88",
+            body={"username": "admin", "password": "LegacyPass!2026"},
+            cookies=cookies_upg,
+            peer_ip="198.51.100.210",
         )
         assert st == 200
+        assert store.get_panel_config()["password_hash"].startswith("scrypt$")
+
+        # CLI force_reset_password rotates secret_key and immediately invalidates ALL sessions
         AuthManager(store, init_overrides={"force_reset_password": "CliResetPassword!2026"})
-        st, _, _ = _http_call(srv, "GET", "/sec-audit/api/dashboard", cookies=cookies2)
+        st, _, _ = _http_call(srv, "GET", "/sec-audit/api/dashboard", cookies=cookies_upg)
+        assert st == 401
+        st, _, _ = _http_call(srv, "GET", "/sec-audit/api/dashboard", cookies=cookies_admin2)
         assert st == 401
 
-        print("[PASS] Security hardening audit suite (SSRF, Clash secret, SHA256, isolated subs, IPv6/XFF, CSRF/CSP, revocation, validation)")
+        print("[PASS] Security hardening audit suite v3.2 (scrypt, per-session revoke, rightmost XFF, non-ASCII, fail-closed SHA256, sub rate-limit, redaction)")
 
 
 def test_singbox_auto_migration() -> None:

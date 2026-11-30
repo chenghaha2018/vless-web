@@ -1968,8 +1968,9 @@
               <div class="field"><label>管理员账号</label><input name="username" type="text" value="${esc(s.username)}"></div>
               <div class="field"><label>当前密码 (修改账号/密码必填)</label><input name="current_password" type="password" autocomplete="current-password" placeholder="仅修改账号或密码时填写"></div>
               <div class="field"><label>新密码 (留空不改)</label><input name="new_password" type="password" autocomplete="new-password" placeholder="至少 8 位字符"></div>
+              <div class="field"><label>监听地址 (0.0.0.0 或 127.0.0.1)</label><input name="host" type="text" class="mono" value="${esc(s.host || "0.0.0.0")}"></div>
               <div class="field"><label>监听端口</label><input name="port" type="number" class="mono" value="${esc(s.port)}"></div>
-              <div class="field">
+              <div class="field full">
                 <label>安全入口路径 (Base Path)</label>
                 <input name="base_path" type="text" class="mono" value="${esc(s.base_path)}">
               </div>
@@ -2039,6 +2040,7 @@
             username: f.username.value.trim(),
             current_password: f.current_password.value,
             new_password: f.new_password.value,
+            host: f.host.value.trim(),
             port: Number(f.port.value),
             node_address: f.node_address.value.trim(),
             base_path: f.base_path.value.trim(),

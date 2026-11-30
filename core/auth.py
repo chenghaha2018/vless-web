@@ -16,26 +16,76 @@ from typing import Any
 
 from .config import DEFAULT_PANEL_PORT
 from .storage import DataStore
-from .sysutils import normalize_rate_limit_key, validate_hostname
+from .sysutils import normalize_rate_limit_key, validate_hostname, validate_listen_ip
 
 _RE_BASE_PATH = re.compile(r"^(/[A-Za-z0-9._-]{1,64})*$")
+_PBKDF2_ITERS = 600_000
+_SCRYPT_N = 16384
+_SCRYPT_R = 8
+_SCRYPT_P = 1
 
 
 def hash_password(password: str, salt: str | None = None) -> str:
     salt_str = salt or secrets.token_hex(16)
-    dk = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt_str.encode("utf-8"), 120_000)
-    return f"pbkdf2_sha256$120000${salt_str}${base64.b64encode(dk).decode('ascii')}"
+    if hasattr(hashlib, "scrypt"):
+        dk = hashlib.scrypt(
+            password.encode("utf-8"),
+            salt=salt_str.encode("ascii"),
+            n=_SCRYPT_N,
+            r=_SCRYPT_R,
+            p=_SCRYPT_P,
+            maxmem=32 * 1024 * 1024,
+            dklen=32,
+        )
+        return f"scrypt${_SCRYPT_N}${_SCRYPT_R}${_SCRYPT_P}${salt_str}${base64.b64encode(dk).decode('ascii')}"
+    dk = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt_str.encode("utf-8"), _PBKDF2_ITERS)
+    return f"pbkdf2_sha256${_PBKDF2_ITERS}${salt_str}${base64.b64encode(dk).decode('ascii')}"
+
+
+def needs_rehash(encoded: str) -> bool:
+    if not encoded:
+        return True
+    if encoded.startswith("scrypt$"):
+        return False
+    if encoded.startswith("pbkdf2_sha256$"):
+        if hasattr(hashlib, "scrypt"):
+            return True
+        try:
+            iters = int(encoded.split("$", 3)[1])
+            return iters < _PBKDF2_ITERS
+        except Exception:
+            return True
+    return True
 
 
 def verify_password(password: str, encoded: str) -> bool:
     try:
+        if encoded.startswith("scrypt$"):
+            _, n_s, r_s, p_s, salt_str, b64_hash = encoded.split("$", 5)
+            n_val, r_val, p_val = int(n_s), int(r_s), int(p_s)
+            if not (1024 <= n_val <= 65536 and 1 <= r_val <= 16 and 1 <= p_val <= 4):
+                return False
+            dk = hashlib.scrypt(
+                password.encode("utf-8"),
+                salt=salt_str.encode("utf-8"),
+                n=n_val,
+                r=r_val,
+                p=p_val,
+                maxmem=64 * 1024 * 1024,
+                dklen=32,
+            )
+            expected = base64.b64encode(dk).decode("ascii")
+            return hmac.compare_digest(expected.encode("utf-8"), b64_hash.encode("utf-8"))
+
         algo, iters_str, salt_str, b64_hash = encoded.split("$", 3)
         if algo != "pbkdf2_sha256":
             return False
         iters = int(iters_str)
+        if not (10_000 <= iters <= 5_000_000):
+            return False
         dk = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt_str.encode("utf-8"), iters)
         expected = base64.b64encode(dk).decode("ascii")
-        return hmac.compare_digest(expected, b64_hash)
+        return hmac.compare_digest(expected.encode("utf-8"), b64_hash.encode("utf-8"))
     except Exception:
         return False
 
@@ -46,7 +96,6 @@ class AuthManager:
     COOKIE_NAME = "vless_web_session"
     SESSION_TTL = 7 * 86400
     MAX_FAILURES = 5
-    GLOBAL_MAX_FAILURES = 20
     LOCKOUT_SECONDS = 300
     MIN_PASSWORD_LEN = 8
 
@@ -54,6 +103,8 @@ class AuthManager:
         self.store = store
         self._lock = threading.RLock()
         self._failures: dict[str, list[float]] = {}
+        self._sub_failures: dict[str, list[float]] = {}
+        self._revoked_nonces: dict[str, float] = {}
         self.initial_credentials: dict[str, str] | None = None
         self._ensure_panel_config(init_overrides or {})
 
@@ -90,9 +141,9 @@ class AuthManager:
                 changed = True
 
             if "tls_enabled" not in cfg:
-                cfg["tls_enabled"] = False
-                cfg["tls_cert"] = ""
-                cfg["tls_key"] = ""
+                cfg["tls_enabled"] = bool(overrides.get("tls_enabled", False))
+                cfg["tls_cert"] = str(overrides.get("tls_cert") or "")
+                cfg["tls_key"] = str(overrides.get("tls_key") or "")
                 changed = True
 
             if "title" not in cfg:
@@ -100,7 +151,7 @@ class AuthManager:
                 changed = True
 
             if "trust_proxy_headers" not in cfg:
-                cfg["trust_proxy_headers"] = False
+                cfg["trust_proxy_headers"] = bool(overrides.get("trust_proxy_headers", False))
                 changed = True
 
             if overrides.get("force_reset_password"):
@@ -145,7 +196,22 @@ class AuthManager:
         with self._lock:
             cfg = self.store.get_panel_config()
             cfg["secret_key"] = secrets.token_hex(32)
+            self._revoked_nonces.clear()
             self.store.save_panel_config(cfg)
+
+    def revoke_token(self, token: str) -> None:
+        payload = self.verify_token(token)
+        if not payload:
+            return
+        nonce = str(payload.get("nonce") or "")
+        exp = float(payload.get("exp") or (time.time() + self.SESSION_TTL))
+        if not nonce:
+            return
+        with self._lock:
+            now = time.time()
+            if len(self._revoked_nonces) > 512:
+                self._revoked_nonces = {k: v for k, v in self._revoked_nonces.items() if v > now}
+            self._revoked_nonces[nonce] = exp
 
     def update_settings(self, updates: dict[str, Any]) -> dict[str, Any]:
         with self._lock:
@@ -173,6 +239,9 @@ class AuthManager:
                 cfg["password_hash"] = hash_password(new_pw)
                 cfg["secret_key"] = secrets.token_hex(32)
 
+            if "host" in updates and updates["host"] is not None:
+                h_raw = str(updates["host"]).strip()
+                cfg["host"] = validate_listen_ip(h_raw) if h_raw else "0.0.0.0"
             if "port" in updates and updates["port"]:
                 port = int(updates["port"])
                 if not (1 <= port <= 65535):
@@ -209,7 +278,7 @@ class AuthManager:
                     test_ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
                     test_ctx.load_cert_chain(certfile=str(cp), keyfile=str(kp))
                 except (ssl.SSLError, OSError) as exc:
-                    raise ValueError(f"TLS 证书与私钥校验失败: {exc}") from exc
+                    raise ValueError("TLS 证书或私钥无法加载，请检查文件路径与 PEM 格式") from exc
 
             cfg["tls_enabled"] = next_tls_enabled
             cfg["tls_cert"] = next_tls_cert
@@ -231,41 +300,68 @@ class AuthManager:
                 }
                 self._failures = {k: v for k, v in self._failures.items() if v}
 
-            for bucket_key, limit in ((key, self.MAX_FAILURES), ("__global__", self.GLOBAL_MAX_FAILURES)):
-                attempts = [t for t in self._failures.get(bucket_key, []) if now - t < self.LOCKOUT_SECONDS]
-                if attempts:
-                    self._failures[bucket_key] = attempts
-                else:
-                    self._failures.pop(bucket_key, None)
-                if len(attempts) >= limit:
-                    wait = int(self.LOCKOUT_SECONDS - (now - attempts[0])) + 1
-                    return True, max(1, wait)
+            attempts = [t for t in self._failures.get(key, []) if now - t < self.LOCKOUT_SECONDS]
+            if attempts:
+                self._failures[key] = attempts
+            else:
+                self._failures.pop(key, None)
+            if len(attempts) >= self.MAX_FAILURES:
+                wait = int(self.LOCKOUT_SECONDS - (now - attempts[0])) + 1
+                return True, max(1, wait)
             return False, 0
 
     def record_failure(self, client_ip: str) -> None:
         key = normalize_rate_limit_key(client_ip)
         with self._lock:
             now = time.time()
-            for bucket_key in (key, "__global__"):
-                attempts = [t for t in self._failures.get(bucket_key, []) if now - t < self.LOCKOUT_SECONDS]
-                attempts.append(now)
-                self._failures[bucket_key] = attempts
+            attempts = [t for t in self._failures.get(key, []) if now - t < self.LOCKOUT_SECONDS]
+            attempts.append(now)
+            self._failures[key] = attempts
 
     def clear_failures(self, client_ip: str) -> None:
         key = normalize_rate_limit_key(client_ip)
         with self._lock:
             self._failures.pop(key, None)
 
+    def check_and_record_sub_failure(self, client_ip: str, record: bool = False) -> bool:
+        """Per-IP / IPv6-/64 rate limiter for invalid /sub/ token probes (20 failures / 5 min)."""
+        key = normalize_rate_limit_key(client_ip)
+        with self._lock:
+            now = time.time()
+            if len(self._sub_failures) > 512:
+                self._sub_failures = {
+                    k: [t for t in v if now - t < self.LOCKOUT_SECONDS]
+                    for k, v in self._sub_failures.items()
+                }
+                self._sub_failures = {k: v for k, v in self._sub_failures.items() if v}
+            attempts = [t for t in self._sub_failures.get(key, []) if now - t < self.LOCKOUT_SECONDS]
+            if record:
+                attempts.append(now)
+            if attempts:
+                self._sub_failures[key] = attempts
+            else:
+                self._sub_failures.pop(key, None)
+            return len(attempts) >= 20
+
     def authenticate(self, username: str, password: str, client_ip: str) -> tuple[bool, str, str]:
         limited, wait = self.is_rate_limited(client_ip)
         if limited:
             return False, f"登录失败次数过多，请 {wait} 秒后再试", ""
         cfg = self.store.get_panel_config()
-        # Evaluate both checks unconditionally to eliminate PBKDF2 username timing oracle
-        user_ok = hmac.compare_digest(username.strip(), cfg.get("username", "admin"))
-        pass_ok = verify_password(password, cfg.get("password_hash", ""))
+        # Evaluate both checks unconditionally using UTF-8 bytes (handles non-ASCII & avoids timing oracle)
+        user_ok = hmac.compare_digest(
+            username.strip().encode("utf-8"),
+            str(cfg.get("username", "admin")).encode("utf-8"),
+        )
+        stored_hash = str(cfg.get("password_hash", ""))
+        pass_ok = verify_password(password, stored_hash)
         if user_ok and pass_ok:
             self.clear_failures(client_ip)
+            if needs_rehash(stored_hash):
+                with self._lock:
+                    fresh = self.store.get_panel_config()
+                    fresh["password_hash"] = hash_password(password)
+                    self.store.save_panel_config(fresh)
             token = self.create_token(cfg["username"])
             return True, "登录成功", token
         self.record_failure(client_ip)
@@ -276,7 +372,7 @@ class AuthManager:
         payload = {
             "u": username,
             "exp": int(time.time()) + self.SESSION_TTL,
-            "nonce": secrets.token_hex(8),
+            "nonce": secrets.token_hex(12),
         }
         raw = base64.urlsafe_b64encode(json.dumps(payload, separators=(",", ":")).encode("utf-8")).decode("ascii")
         sig = hmac.new(cfg["secret_key"].encode("utf-8"), raw.encode("ascii"), hashlib.sha256).hexdigest()
@@ -289,13 +385,19 @@ class AuthManager:
             raw, sig = token.rsplit(".", 1)
             cfg = self.store.get_panel_config()
             expected = hmac.new(cfg["secret_key"].encode("utf-8"), raw.encode("ascii"), hashlib.sha256).hexdigest()
-            if not hmac.compare_digest(sig, expected):
+            if not hmac.compare_digest(sig.encode("utf-8"), expected.encode("utf-8")):
                 return None
             payload = json.loads(base64.urlsafe_b64decode(raw.encode("ascii")).decode("utf-8"))
-            if int(payload.get("exp", 0)) < int(time.time()):
+            now = int(time.time())
+            if int(payload.get("exp", 0)) < now:
                 return None
             if payload.get("u") != cfg.get("username"):
                 return None
+            nonce = str(payload.get("nonce") or "")
+            if nonce:
+                with self._lock:
+                    if nonce in self._revoked_nonces:
+                        return None
             return payload
         except Exception:
             return None
