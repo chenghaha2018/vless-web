@@ -1,0 +1,27 @@
+# Python caches
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Local demo state & generated secrets/certs
+demo_data/
+*.crt
+*.key
+*.pem
+panel.json
+db.json
+warp.json
+telegram.json
+sub.info
+
+# Release archives & local design artifacts
+*.tar.gz
+*.zip
+.stitch/
+
+# OS / Editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+.env
