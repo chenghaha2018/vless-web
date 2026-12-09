@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-PANEL_VERSION = "3.3.0"
+PANEL_VERSION = "3.3.1"
 DEFAULT_CFG_DIR = "/etc/vless-reality"
 DEFAULT_PANEL_PORT = 2053
 AUTO_PORT_MIN = 20000

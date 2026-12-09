@@ -335,6 +335,8 @@ class PanelRequestHandler(BaseHTTPRequestHandler):
 
             # 4. Static Web UI assets
             self._serve_static(rel_path)
+        except (BrokenPipeError, ConnectionResetError, TimeoutError, ssl.SSLError):
+            return
         except ValueError as exc:
             self._send_error_json(400, str(exc))
         except Exception:
@@ -400,6 +402,8 @@ class PanelRequestHandler(BaseHTTPRequestHandler):
             body = self._read_json_body() if method in ("POST", "PUT") else {}
             qs = urllib.parse.parse_qs(parsed.query)
             self._handle_api_write(method, rel_path, body, qs)
+        except (BrokenPipeError, ConnectionResetError, TimeoutError, ssl.SSLError):
+            return
         except ValueError as exc:
             self._send_error_json(400, str(exc))
         except Exception:

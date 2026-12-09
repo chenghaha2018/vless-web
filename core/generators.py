@@ -908,7 +908,7 @@ class ConfigGenerator:
         else:
             return None
         if ip_version in ("ipv4_only", "ipv6_only", "prefer_ipv4", "prefer_ipv6"):
-            out["domain_strategy"] = ip_version
+            out["domain_resolver"] = {"server": "dns-local", "strategy": ip_version}
         if node.get("via_warp") and self.store.get_warp_mode() != "disabled":
             out["detour"] = "warp"
         return out
@@ -922,11 +922,12 @@ class ConfigGenerator:
 
         listen_addr = self.sys.listen_addr()
         direct_ip = self.store.get_direct_ip_version()
+        chain_default_ip = direct_ip if direct_ip in ("ipv4_only", "ipv6_only", "prefer_ipv4", "prefer_ipv6") else "prefer_ipv4"
 
         def _sb_direct(tag: str, ip_ver: str) -> dict[str, Any]:
             d: dict[str, Any] = {"type": "direct", "tag": tag}
             if ip_ver in ("ipv4_only", "ipv6_only", "prefer_ipv4", "prefer_ipv6"):
-                d["domain_strategy"] = ip_ver
+                d["domain_resolver"] = {"server": "dns-local", "strategy": ip_ver}
             return d
 
         outbounds: list[dict[str, Any]] = [_sb_direct("direct", direct_ip), {"type": "block", "tag": "block"}]
@@ -971,8 +972,8 @@ class ConfigGenerator:
             strategy = grp.get("strategy", "leastPing")
             members = []
             for nname in grp.get("nodes") or []:
-                ntag = f"chain-{nname}-prefer-ipv4"
-                _add_out(self.build_singbox_chain_outbound(nname, ntag, "prefer_ipv4"))
+                ntag = f"chain-{nname}-{chain_default_ip.replace('_', '-')}"
+                _add_out(self.build_singbox_chain_outbound(nname, ntag, chain_default_ip))
                 members.append(ntag)
             if gname and members:
                 if strategy == "leastPing":
@@ -1012,9 +1013,9 @@ class ConfigGenerator:
                 route_rules.append({"auth_user": [u["name"]], "outbound": "direct"})
             elif urouting.startswith("chain:"):
                 nname = urouting.split(":", 1)[1]
-                ntag = f"chain-{nname}-prefer-ipv4"
-                if self.build_singbox_chain_outbound(nname, ntag, "prefer_ipv4"):
-                    _add_out(self.build_singbox_chain_outbound(nname, ntag, "prefer_ipv4"))
+                ntag = f"chain-{nname}-{chain_default_ip.replace('_', '-')}"
+                if self.build_singbox_chain_outbound(nname, ntag, chain_default_ip):
+                    _add_out(self.build_singbox_chain_outbound(nname, ntag, chain_default_ip))
                     route_rules.append({"auth_user": [u["name"]], "outbound": ntag})
 
         # Multi-IP outbounds
@@ -1045,7 +1046,7 @@ class ConfigGenerator:
                 tag = "block"
             elif outbound.startswith("chain:"):
                 nname = outbound.split(":", 1)[1]
-                tag = f"chain-{nname}-prefer-ipv4"
+                tag = f"chain-{nname}-{ip_ver.replace('_', '-')}"
                 _add_out(self.build_singbox_chain_outbound(nname, tag, ip_ver))
             elif outbound.startswith("balancer:"):
                 tag = f"balancer-{outbound.split(':', 1)[1]}"
@@ -1224,8 +1225,17 @@ class ConfigGenerator:
         if not inbounds:
             return None
 
+        default_resolver: dict[str, Any] = {"server": "dns-local"}
+        if direct_ip in ("ipv4_only", "ipv6_only", "prefer_ipv4", "prefer_ipv6"):
+            default_resolver["strategy"] = direct_ip
+
         config: dict[str, Any] = {
             "log": {"level": "warn", "timestamp": True},
+            "dns": {
+                "servers": [
+                    {"type": "local", "tag": "dns-local"},
+                ],
+            },
             "experimental": {
                 "clash_api": {
                     "external_controller": f"127.0.0.1:{SINGBOX_CLASH_API_PORT}",
@@ -1234,7 +1244,11 @@ class ConfigGenerator:
             },
             "inbounds": inbounds,
             "outbounds": outbounds,
-            "route": {"rules": route_rules, "final": "direct"},
+            "route": {
+                "default_domain_resolver": default_resolver,
+                "rules": route_rules,
+                "final": "direct",
+            },
         }
         if endpoints:
             config["endpoints"] = endpoints

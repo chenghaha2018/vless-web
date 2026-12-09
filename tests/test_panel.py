@@ -366,10 +366,11 @@ def test_end_to_end_http() -> None:
         imp_res = json.loads(imr)["data"]
         assert st == 200 and len(imp_res["imported"]) == 7
 
+        req("/api/routing/direct-ip", "POST", {"mode": "prefer_ipv6"})
         req("/api/routing/balancer", "POST", {"name": "pool1", "strategy": "leastPing", "nodes": ["hk1", "SG-Reality", "US-SS2022"]})
         req("/api/routing/rules", "POST", {"type": "openai", "outbound": "warp", "ip_version": "prefer_ipv4"})
         req("/api/routing/rules", "POST", {"type": "custom", "outbound": "balancer:pool1", "domains": "example.org, 8.8.8.8/32", "ip_version": "prefer_ipv4"})
-        req("/api/routing/rules", "POST", {"type": "custom", "outbound": "chain:DE-Hy2", "domains": "de.test.org", "ip_version": "prefer_ipv4"})
+        req("/api/routing/rules", "POST", {"type": "custom", "outbound": "chain:DE-Hy2", "domains": "de.test.org", "ip_version": "prefer_ipv6"})
         req("/api/routing/ip-routing", "POST", {"enabled": True, "rules": [{"inbound_ip": "203.0.113.42", "outbound_ip": "203.0.113.43"}]})
 
         xray_cfg2 = json.loads((Path(td) / "config.json").read_text(encoding="utf-8"))
@@ -381,9 +382,15 @@ def test_end_to_end_http() -> None:
         assert "direct-ip-203-0-113-43" in out_tags
         assert "burstObservatory" in xray_cfg2
 
-        sb_cfg2 = json.loads((Path(td) / "singbox.json").read_text(encoding="utf-8"))
+        sb_raw_text2 = (Path(td) / "singbox.json").read_text(encoding="utf-8")
+        assert '"domain_strategy"' not in sb_raw_text2
+        sb_cfg2 = json.loads(sb_raw_text2)
+        assert sb_cfg2["dns"]["servers"][0] == {"type": "local", "tag": "dns-local"}
+        assert sb_cfg2["route"]["default_domain_resolver"] == {"server": "dns-local", "strategy": "prefer_ipv6"}
+        direct_sb_ob = next(o for o in sb_cfg2["outbounds"] if o["tag"] == "direct")
+        assert direct_sb_ob["domain_resolver"] == {"server": "dns-local", "strategy": "prefer_ipv6"}
         sb_out_tags = {o["tag"] for o in sb_cfg2["outbounds"]}
-        assert any(t.startswith("chain-DE-Hy2") for t in sb_out_tags)
+        assert "chain-DE-Hy2-prefer-ipv6" in sb_out_tags
         assert "direct-ip-203-0-113-43" in sb_out_tags
         assert any("openai.com" in (r.get("domain_suffix") or []) for r in sb_cfg2.get("route", {}).get("rules", []))
 

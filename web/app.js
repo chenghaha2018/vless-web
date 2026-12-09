@@ -1929,10 +1929,7 @@
           <div class="row-inline">
             <select id="rt-outbound" class="input-compact">${outOpts}</select>
             <select id="rt-ipver" class="input-compact">
-              <option value="prefer_ipv4">优先 IPv4</option>
-              <option value="prefer_ipv6">优先 IPv6</option>
-              <option value="ipv4_only">仅 IPv4</option>
-              <option value="ipv6_only">仅 IPv6</option>
+              ${[["prefer_ipv4", "优先 IPv4"], ["prefer_ipv6", "优先 IPv6"], ["ipv4_only", "仅 IPv4"], ["ipv6_only", "仅 IPv6"]].map(([k, l]) => `<option value="${k}" ${(d.direct_ip_version === k || (!["prefer_ipv4", "prefer_ipv6", "ipv4_only", "ipv6_only"].includes(d.direct_ip_version) && k === "prefer_ipv4")) ? "selected" : ""}>${l}</option>`).join("")}
             </select>
             ${(d.rules || []).length ? `<button type="button" class="btn btn-danger btn-xs" id="btn-clear-rules">清空全部</button>` : ""}
           </div>
