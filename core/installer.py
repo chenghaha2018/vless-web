@@ -353,6 +353,32 @@ class BinaryInstaller:
 
         raise RuntimeError(f"未知二进制组件: {name}")
 
+    def _ensure_acme_deps(self, log: TaskLogger) -> None:
+        need_socat = not shutil.which("socat")
+        need_cron = not shutil.which("crontab")
+        if not need_socat and not need_cron:
+            return
+        distro = self.sys.detect_distro()
+        log.info("正在补齐 ACME 依赖组件 (socat / cron)...")
+        if distro in ("debian", "ubuntu"):
+            self.sys.run_cmd(["apt-get", "update", "-qq"], timeout=60)
+            pkgs = (["socat"] if need_socat else []) + (["cron"] if need_cron else [])
+            self.sys.run_cmd(["apt-get", "install", "-y", "-qq", *pkgs], timeout=90)
+            if need_cron and shutil.which("systemctl"):
+                self.sys.run_cmd(["systemctl", "enable", "--now", "cron"], timeout=15)
+        elif distro == "centos":
+            pkgs = (["socat"] if need_socat else []) + (["cronie"] if need_cron else [])
+            mgr = "dnf" if shutil.which("dnf") else "yum"
+            self.sys.run_cmd([mgr, "install", "-y", "-q", *pkgs], timeout=90)
+            if need_cron and shutil.which("systemctl"):
+                self.sys.run_cmd(["systemctl", "enable", "--now", "crond"], timeout=15)
+        elif distro == "alpine":
+            pkgs = (["socat"] if need_socat else []) + (["dcron"] if need_cron else [])
+            self.sys.run_cmd(["apk", "add", "--no-cache", *pkgs], timeout=60)
+            if need_cron and shutil.which("rc-service"):
+                self.sys.run_cmd(["rc-update", "add", "dcron", "default"], timeout=10)
+                self.sys.run_cmd(["rc-service", "dcron", "start"], timeout=10)
+
     def issue_acme_cert(self, domain: str, log: TaskLogger, email: str = ACME_DEFAULT_EMAIL) -> dict[str, str]:
         domain = validate_hostname(domain, label="域名")
         email = validate_email(email or ACME_DEFAULT_EMAIL, allow_empty=True)
@@ -368,6 +394,8 @@ class BinaryInstaller:
             self.store._write_text(self.store.cfg_dir / "cert_domain", domain + "\n")
             log.ok(f"[演示模式] 证书申请完成: {domain}")
             return {"domain": domain, "cert": str(cert_file), "key": str(key_file)}
+
+        self._ensure_acme_deps(log)
 
         acme = Path.home() / ".acme.sh" / "acme.sh"
         if not acme.exists():
@@ -388,6 +416,8 @@ class BinaryInstaller:
                     raise RuntimeError(f"acme.sh 主脚本 SHA-256 校验失败 ({actual_sha[:16]}...)，已中止安装")
                 log.ok(f"acme.sh v{_ACME_SH_VERSION} SHA-256 校验通过 ({actual_sha[:16]}...)")
                 install_cmd = ["sh", str(acme_src), "--install", "--home", str(acme.parent)]
+                if not shutil.which("crontab"):
+                    install_cmd.append("--force")
                 if email:
                     install_cmd.extend(["--accountemail", email])
                 rc, out, err = self.sys.run_cmd(install_cmd, timeout=90, cwd=acme_src.parent)
@@ -409,11 +439,13 @@ class BinaryInstaller:
         if rc != 0:
             raise RuntimeError(f"证书签发失败: {err or out}")
 
+        reload_cmd = "systemctl restart vless-web 2>/dev/null || rc-service vless-web restart 2>/dev/null || true"
         rc, out, err = self.sys.run_cmd(
             [
                 str(acme), "--install-cert", "-d", domain, "--ecc",
                 "--fullchain-file", str(cert_file),
                 "--key-file", str(key_file),
+                "--reloadcmd", reload_cmd,
             ],
             timeout=30,
         )
