@@ -526,10 +526,217 @@ class LinkBuilder:
             links.extend(self.store.get_external_links())
         return _b64("\n".join(links))
 
-    def generate_clash_sub(self, username: str | None = None, protocol_filter: str | None = None) -> str:
+    def build_clash_proxy_entry(
+        self,
+        proto: str,
+        inst: dict[str, Any],
+        short: str = "",
+        username: str | None = None,
+        cred_override: str = "",
+    ) -> tuple[str, str]:
         _, addr_raw, country = self._server_addr()
         suf = ip_suffix(addr_raw)
         prefix = f"{country}-" if country else ""
+        label_short = short or proto
+        port = int(inst.get("outer_port") or inst.get("port") or 0)
+        name = f"{prefix}{label_short}-{port}" + (f"-{username}" if username else (f"-{suf}" if suf else ""))
+        uid = cred_override or inst.get("uuid", "")
+        pw = cred_override or inst.get("password", "")
+        sni = inst.get("sni", "www.microsoft.com")
+        path = inst.get("path", "/")
+        skip_verify = "false" if self._has_valid_acme_cert_for(sni) else "true"
+        entry = ""
+
+        if proto == "vless":
+            entry = (
+                f"  - name: {_yaml_str(name)}\n    type: vless\n    server: {_yaml_str(addr_raw)}\n    port: {port}\n"
+                f"    uuid: {_yaml_str(uid)}\n    network: tcp\n    tls: true\n    udp: true\n"
+                f"    flow: xtls-rprx-vision\n    servername: {_yaml_str(sni)}\n"
+                f"    reality-opts:\n      public-key: {_yaml_str(inst.get('public_key', ''))}\n      short-id: {_yaml_str(inst.get('short_id', ''))}\n"
+                f"    client-fingerprint: chrome"
+            )
+        elif proto == "vless-xhttp":
+            entry = (
+                f"  - name: {_yaml_str(name)}\n    type: vless\n    server: {_yaml_str(addr_raw)}\n    port: {port}\n"
+                f"    uuid: {_yaml_str(uid)}\n    network: xhttp\n    tls: true\n    udp: true\n    servername: {_yaml_str(sni)}\n"
+                f"    xhttp-opts:\n      path: {_yaml_str(path)}\n      mode: auto\n"
+                f"    reality-opts:\n      public-key: {_yaml_str(inst.get('public_key', ''))}\n      short-id: {_yaml_str(inst.get('short_id', ''))}\n"
+                f"    client-fingerprint: chrome"
+            )
+        elif proto == "vless-ws":
+            entry = (
+                f"  - name: {_yaml_str(name)}\n    type: vless\n    server: {_yaml_str(addr_raw)}\n    port: {port}\n"
+                f"    uuid: {_yaml_str(uid)}\n    network: ws\n    tls: true\n    udp: true\n    skip-cert-verify: {skip_verify}\n"
+                f"    servername: {_yaml_str(sni)}\n    ws-opts:\n      path: {_yaml_str(path)}\n      headers:\n        Host: {_yaml_str(sni)}"
+            )
+        elif proto == "vless-ws-notls":
+            host = inst.get("host") or addr_raw
+            entry = (
+                f"  - name: {_yaml_str(name)}\n    type: vless\n    server: {_yaml_str(addr_raw)}\n    port: {port}\n"
+                f"    uuid: {_yaml_str(uid)}\n    network: ws\n    tls: false\n    udp: true\n"
+                f"    ws-opts:\n      path: {_yaml_str(path)}\n      headers:\n        Host: {_yaml_str(host)}"
+            )
+        elif proto == "vless-vision":
+            entry = (
+                f"  - name: {_yaml_str(name)}\n    type: vless\n    server: {_yaml_str(addr_raw)}\n    port: {port}\n"
+                f"    uuid: {_yaml_str(uid)}\n    network: tcp\n    tls: true\n    udp: true\n    flow: xtls-rprx-vision\n"
+                f"    skip-cert-verify: {skip_verify}\n    servername: {_yaml_str(sni)}\n    client-fingerprint: chrome"
+            )
+        elif proto in ("ss2022", "ss-legacy"):
+            entry = (
+                f"  - name: {_yaml_str(name)}\n    type: ss\n    server: {_yaml_str(addr_raw)}\n    port: {port}\n"
+                f"    cipher: {_yaml_str(inst.get('method', 'aes-256-gcm'))}\n    password: {_yaml_str(pw)}\n    udp: true"
+            )
+        elif proto == "socks":
+            entry = f"  - name: {_yaml_str(name)}\n    type: socks5\n    server: {_yaml_str(addr_raw)}\n    port: {port}\n    udp: true"
+            if inst.get("auth_mode") != "noauth" and inst.get("username"):
+                entry += f"\n    username: {_yaml_str(inst.get('username', ''))}\n    password: {_yaml_str(pw)}"
+        elif proto == "http":
+            entry = f"  - name: {_yaml_str(name)}\n    type: http\n    server: {_yaml_str(addr_raw)}\n    port: {port}"
+            if inst.get("auth_mode") != "noauth" and inst.get("username"):
+                entry += f"\n    username: {_yaml_str(inst.get('username', ''))}\n    password: {_yaml_str(pw)}"
+        return name, entry
+
+    def build_client_outbound_json(self, proto: str, inst: dict[str, Any], short: str = "") -> tuple[str, str]:
+        _, addr_raw, country = self._server_addr()
+        suf = ip_suffix(addr_raw)
+        prefix = f"{country}-" if country else ""
+        port = int(inst.get("outer_port") or inst.get("port") or 0)
+        tag = f"{prefix}{short or proto}-{port}" + (f"-{suf}" if suf else "")
+        sni = inst.get("sni", "www.microsoft.com")
+        path = inst.get("path", "/")
+        insecure = not self._has_valid_acme_cert_for(sni)
+
+        if proto == "vless-xhttp":
+            xray_out = {
+                "tag": tag,
+                "protocol": "vless",
+                "settings": {
+                    "vnext": [{
+                        "address": addr_raw,
+                        "port": port,
+                        "users": [{"id": inst.get("uuid", ""), "encryption": "none"}],
+                    }]
+                },
+                "streamSettings": {
+                    "network": "xhttp",
+                    "security": "reality",
+                    "xhttpSettings": {"path": path, "mode": "auto", "host": sni},
+                    "realitySettings": {
+                        "serverName": sni,
+                        "fingerprint": "chrome",
+                        "publicKey": inst.get("public_key", ""),
+                        "shortId": inst.get("short_id", ""),
+                    },
+                },
+            }
+            return "Xray Outbound JSON", json.dumps(xray_out, ensure_ascii=False, indent=2)
+
+        out: dict[str, Any] = {}
+        if proto == "vless":
+            out = {
+                "type": "vless",
+                "tag": tag,
+                "server": addr_raw,
+                "server_port": port,
+                "uuid": inst.get("uuid", ""),
+                "flow": "xtls-rprx-vision",
+                "tls": {
+                    "enabled": True,
+                    "server_name": sni,
+                    "utls": {"enabled": True, "fingerprint": "chrome"},
+                    "reality": {
+                        "enabled": True,
+                        "public_key": inst.get("public_key", ""),
+                        "short_id": inst.get("short_id", ""),
+                    },
+                },
+            }
+        elif proto == "vless-vision":
+            out = {
+                "type": "vless",
+                "tag": tag,
+                "server": addr_raw,
+                "server_port": port,
+                "uuid": inst.get("uuid", ""),
+                "flow": "xtls-rprx-vision",
+                "tls": {
+                    "enabled": True,
+                    "server_name": sni,
+                    "insecure": insecure,
+                    "utls": {"enabled": True, "fingerprint": "chrome"},
+                },
+            }
+        elif proto == "vless-ws":
+            out = {
+                "type": "vless",
+                "tag": tag,
+                "server": addr_raw,
+                "server_port": port,
+                "uuid": inst.get("uuid", ""),
+                "tls": {"enabled": True, "server_name": sni, "insecure": insecure},
+                "transport": {"type": "ws", "path": path, "headers": {"Host": sni}},
+            }
+        elif proto == "vless-ws-notls":
+            out = {
+                "type": "vless",
+                "tag": tag,
+                "server": addr_raw,
+                "server_port": port,
+                "uuid": inst.get("uuid", ""),
+                "transport": {"type": "ws", "path": path, "headers": {"Host": inst.get("host") or addr_raw}},
+            }
+        elif proto in ("ss2022", "ss-legacy"):
+            out = {
+                "type": "shadowsocks",
+                "tag": tag,
+                "server": addr_raw,
+                "server_port": port,
+                "method": inst.get("method", "aes-256-gcm"),
+                "password": inst.get("password", ""),
+            }
+        elif proto == "socks":
+            out = {"type": "socks", "tag": tag, "server": addr_raw, "server_port": port, "version": "5"}
+            if inst.get("auth_mode") != "noauth" and inst.get("username"):
+                out["username"] = inst.get("username", "")
+                out["password"] = inst.get("password", "")
+        elif proto == "http":
+            out = {"type": "http", "tag": tag, "server": addr_raw, "server_port": port}
+            if inst.get("auth_mode") != "noauth" and inst.get("username"):
+                out["username"] = inst.get("username", "")
+                out["password"] = inst.get("password", "")
+        return "Sing-box Outbound JSON", (json.dumps(out, ensure_ascii=False, indent=2) if out else "")
+
+    def build_surge_proxy_line(
+        self,
+        proto: str,
+        inst: dict[str, Any],
+        short: str = "",
+        username: str | None = None,
+        cred_override: str = "",
+    ) -> tuple[str, str]:
+        _, addr_raw, country = self._server_addr()
+        suf = ip_suffix(addr_raw)
+        prefix = f"{country}-" if country else ""
+        port = int(inst.get("port") or 0)
+        name = f"{prefix}{short or proto}-{port}" + (f"-{username}" if username else (f"-{suf}" if suf else ""))
+        pw = cred_override or inst.get("password", "")
+        line = ""
+        if proto in ("ss2022", "ss-legacy"):
+            line = f"{name} = ss, {addr_raw}, {port}, encrypt-method={inst.get('method', 'aes-256-gcm')}, password={pw}"
+        elif proto == "socks":
+            if inst.get("auth_mode") != "noauth" and inst.get("username"):
+                line = f"{name} = socks5, {addr_raw}, {port}, username={inst.get('username', '')}, password={pw}"
+            else:
+                line = f"{name} = socks5, {addr_raw}, {port}"
+        elif proto == "http":
+            if inst.get("auth_mode") != "noauth" and inst.get("username"):
+                line = f"{name} = http, {addr_raw}, {port}, username={inst.get('username', '')}, password={pw}"
+            else:
+                line = f"{name} = http, {addr_raw}, {port}"
+        return name, line
+
+    def generate_clash_sub(self, username: str | None = None, protocol_filter: str | None = None) -> str:
         proxies_yaml: list[str] = []
         names: list[str] = []
 
@@ -545,64 +752,7 @@ class LinkBuilder:
                     if not u:
                         continue
                     cred_override = u.get("uuid", "")
-                port = int(inst.get("outer_port") or inst.get("port") or 0)
-                name = f"{prefix}{short}-{port}" + (f"-{username}" if username else (f"-{suf}" if suf else ""))
-                uid = cred_override or inst.get("uuid", "")
-                pw = cred_override or inst.get("password", "")
-                sni = inst.get("sni", "www.microsoft.com")
-                path = inst.get("path", "/")
-                skip_verify = "false" if self._has_valid_acme_cert_for(sni) else "true"
-                entry = ""
-
-                if proto == "vless":
-                    entry = (
-                        f"  - name: {_yaml_str(name)}\n    type: vless\n    server: {_yaml_str(addr_raw)}\n    port: {port}\n"
-                        f"    uuid: {_yaml_str(uid)}\n    network: tcp\n    tls: true\n    udp: true\n"
-                        f"    flow: xtls-rprx-vision\n    servername: {_yaml_str(sni)}\n"
-                        f"    reality-opts:\n      public-key: {_yaml_str(inst.get('public_key', ''))}\n      short-id: {_yaml_str(inst.get('short_id', ''))}\n"
-                        f"    client-fingerprint: chrome"
-                    )
-                elif proto == "vless-xhttp":
-                    entry = (
-                        f"  - name: {_yaml_str(name)}\n    type: vless\n    server: {_yaml_str(addr_raw)}\n    port: {port}\n"
-                        f"    uuid: {_yaml_str(uid)}\n    network: xhttp\n    tls: true\n    udp: true\n    servername: {_yaml_str(sni)}\n"
-                        f"    xhttp-opts:\n      path: {_yaml_str(path)}\n      mode: auto\n"
-                        f"    reality-opts:\n      public-key: {_yaml_str(inst.get('public_key', ''))}\n      short-id: {_yaml_str(inst.get('short_id', ''))}\n"
-                        f"    client-fingerprint: chrome"
-                    )
-                elif proto == "vless-ws":
-                    entry = (
-                        f"  - name: {_yaml_str(name)}\n    type: vless\n    server: {_yaml_str(addr_raw)}\n    port: {port}\n"
-                        f"    uuid: {_yaml_str(uid)}\n    network: ws\n    tls: true\n    udp: true\n    skip-cert-verify: {skip_verify}\n"
-                        f"    servername: {_yaml_str(sni)}\n    ws-opts:\n      path: {_yaml_str(path)}\n      headers:\n        Host: {_yaml_str(sni)}"
-                    )
-                elif proto == "vless-ws-notls":
-                    host = inst.get("host") or addr_raw
-                    entry = (
-                        f"  - name: {_yaml_str(name)}\n    type: vless\n    server: {_yaml_str(addr_raw)}\n    port: {port}\n"
-                        f"    uuid: {_yaml_str(uid)}\n    network: ws\n    tls: false\n    udp: true\n"
-                        f"    ws-opts:\n      path: {_yaml_str(path)}\n      headers:\n        Host: {_yaml_str(host)}"
-                    )
-                elif proto == "vless-vision":
-                    entry = (
-                        f"  - name: {_yaml_str(name)}\n    type: vless\n    server: {_yaml_str(addr_raw)}\n    port: {port}\n"
-                        f"    uuid: {_yaml_str(uid)}\n    network: tcp\n    tls: true\n    udp: true\n    flow: xtls-rprx-vision\n"
-                        f"    skip-cert-verify: {skip_verify}\n    servername: {_yaml_str(sni)}\n    client-fingerprint: chrome"
-                    )
-                elif proto in ("ss2022", "ss-legacy"):
-                    entry = (
-                        f"  - name: {_yaml_str(name)}\n    type: ss\n    server: {_yaml_str(addr_raw)}\n    port: {port}\n"
-                        f"    cipher: {_yaml_str(inst.get('method', 'aes-256-gcm'))}\n    password: {_yaml_str(pw)}\n    udp: true"
-                    )
-                elif proto == "socks":
-                    entry = f"  - name: {_yaml_str(name)}\n    type: socks5\n    server: {_yaml_str(addr_raw)}\n    port: {port}\n    udp: true"
-                    if inst.get("auth_mode") != "noauth" and inst.get("username"):
-                        entry += f"\n    username: {_yaml_str(inst.get('username', ''))}\n    password: {_yaml_str(pw)}"
-                elif proto == "http":
-                    entry = f"  - name: {_yaml_str(name)}\n    type: http\n    server: {_yaml_str(addr_raw)}\n    port: {port}"
-                    if inst.get("auth_mode") != "noauth" and inst.get("username"):
-                        entry += f"\n    username: {_yaml_str(inst.get('username', ''))}\n    password: {_yaml_str(pw)}"
-
+                name, entry = self.build_clash_proxy_entry(proto, inst, short=short, username=username, cred_override=cred_override)
                 if entry:
                     proxies_yaml.append(entry)
                     names.append(f"      - {_yaml_str(name)}")
@@ -621,9 +771,6 @@ class LinkBuilder:
         )
 
     def generate_surge_sub(self, username: str | None = None, protocol_filter: str | None = None) -> str:
-        addr_uri, addr_raw, country = self._server_addr()
-        suf = ip_suffix(addr_raw)
-        prefix = f"{country}-" if country else ""
         lines: list[str] = []
         names: list[str] = []
 
@@ -639,26 +786,7 @@ class LinkBuilder:
                     if not u:
                         continue
                     cred_override = u.get("uuid", "")
-                port = int(inst.get("port") or 0)
-                name = f"{prefix}{short}-{port}" + (f"-{username}" if username else (f"-{suf}" if suf else ""))
-                uid = cred_override or inst.get("uuid", "")
-                pw = cred_override or inst.get("password", "")
-                sni = inst.get("sni", "www.microsoft.com")
-                line = ""
-
-                if proto in ("ss2022", "ss-legacy"):
-                    line = f"{name} = ss, {addr_raw}, {port}, encrypt-method={inst.get('method', 'aes-256-gcm')}, password={pw}"
-                elif proto == "socks":
-                    if inst.get("auth_mode") != "noauth" and inst.get("username"):
-                        line = f"{name} = socks5, {addr_raw}, {port}, username={inst.get('username', '')}, password={pw}"
-                    else:
-                        line = f"{name} = socks5, {addr_raw}, {port}"
-                elif proto == "http":
-                    if inst.get("auth_mode") != "noauth" and inst.get("username"):
-                        line = f"{name} = http, {addr_raw}, {port}, username={inst.get('username', '')}, password={pw}"
-                    else:
-                        line = f"{name} = http, {addr_raw}, {port}"
-
+                name, line = self.build_surge_proxy_line(proto, inst, short=short, username=username, cred_override=cred_override)
                 if line:
                     lines.append(line)
                     names.append(name)

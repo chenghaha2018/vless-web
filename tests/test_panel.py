@@ -263,6 +263,52 @@ def test_end_to_end_http() -> None:
         st, _, tgr = req("/api/telegram/test", "POST", {})
         assert st == 200 and json.loads(tgr)["ok"] is True
 
+        # 7b. Node Studio v3.3.0 enriched details (Clash / Sing-box & Xray JSON / Surge / users_preview) + Reality edit preservation
+        st, _, pr_list_raw = req("/api/protocols")
+        assert st == 200
+        pr_map = {item["protocol"]: item for item in json.loads(pr_list_raw)["data"]}
+        vless_item = pr_map["vless"]
+        vless_inst = vless_item["instances"][0]
+        assert "private_key" not in vless_inst and "users" not in vless_inst
+        assert vless_inst["connect_host"] and vless_inst["tls_mode"] == "reality"
+        assert "proxies:\n" in vless_inst["clash_snippet"] and "reality-opts:" in vless_inst["clash_snippet"]
+        assert "Sing-box" in vless_inst["client_json_label"]
+        sb_outbound_preview = json.loads(vless_inst["client_json_snippet"])
+        assert sb_outbound_preview["type"] == "vless" and sb_outbound_preview["tls"]["reality"]["enabled"] is True
+        assert len(vless_inst["users_preview"]) == 1 and vless_inst["users_preview"][0]["name"] == "alice"
+
+        xhttp_inst = pr_map["vless-xhttp"]["instances"][0]
+        assert "Xray" in xhttp_inst["client_json_label"]
+        xray_outbound_preview = json.loads(xhttp_inst["client_json_snippet"])
+        assert xray_outbound_preview["protocol"] == "vless" and xray_outbound_preview["streamSettings"]["network"] == "xhttp"
+        assert pr_map["ss2022"]["instances"][0]["surge_snippet"]
+
+        # Editing Reality node SNI via mode="replace" without sending private_key preserves keypair & attached users
+        stored_before = srv.store.get_protocol_instances("vless")[0]
+        orig_priv = stored_before["private_key"]
+        orig_pub = stored_before["public_key"]
+        orig_port = int(stored_before["port"])
+        st, _, edit_ir = req("/api/protocols/install", "POST", {
+            "protocol": "vless",
+            "mode": "replace",
+            "replace_port": orig_port,
+            "port": orig_port,
+            "sni": "www.apple.com",
+            "uuid": stored_before["uuid"],
+            "public_key": orig_pub,
+            "short_id": stored_before.get("short_id", ""),
+        })
+        assert st == 200
+        wait_task(json.loads(edit_ir)["task_id"])
+        stored_after = srv.store.get_protocol_instances("vless")[0]
+        assert stored_after["sni"] == "www.apple.com"
+        assert stored_after["private_key"] == orig_priv and stored_after["public_key"] == orig_pub
+        assert len(stored_after.get("users") or []) == 1 and stored_after["users"][0]["name"] == "alice"
+        sb_after_edit = json.loads((Path(td) / "singbox.json").read_text(encoding="utf-8"))
+        vless_sb_ib = next(ib for ib in sb_after_edit["inbounds"] if ib["type"] == "vless" and ib["listen_port"] == orig_port)
+        assert vless_sb_ib["tls"]["server_name"] == "www.apple.com"
+        assert vless_sb_ib["tls"]["reality"]["private_key"] == orig_priv
+
         # 8. Built-in live Subscriptions (work without login cookies!)
         st, _, subr = req("/api/subscriptions")
         sub_uuid = json.loads(subr)["data"]["sub_uuid"]

@@ -199,18 +199,54 @@ class PanelController:
 
     def list_protocols_enriched(self) -> list[dict[str, Any]]:
         items = self.store.list_protocols()
+        _, addr_raw, _ = self.links._server_addr()
         out = []
         for item in items:
             proto = item["protocol"]
             meta = item["meta"]
+            short = meta.get("short", proto)
             svc_state = self.sys.service_status(meta["service"])
             inst_list = []
             for inst in item["instances"]:
                 link = self.links.build_instance_link(proto, inst)
+                _, clash_entry = self.links.build_clash_proxy_entry(proto, inst, short=short)
+                json_label, json_snippet = self.links.build_client_outbound_json(proto, inst, short=short)
+                _, surge_line = self.links.build_surge_proxy_line(proto, inst, short=short)
+                sni = str(inst.get("sni") or "")
+                if proto in ("vless", "vless-xhttp"):
+                    tls_mode = "reality"
+                elif proto in ("vless-vision", "vless-ws"):
+                    tls_mode = "acme_tls" if self.links._has_valid_acme_cert_for(sni) else "self_signed_tls"
+                else:
+                    tls_mode = "none"
+
+                users_preview = []
+                for u in inst.get("users") or []:
+                    uname = str(u.get("name") or "")
+                    if not uname:
+                        continue
+                    used_b = int(u.get("used") or 0)
+                    quota_b = int(u.get("quota") or 0)
+                    users_preview.append({
+                        "name": uname,
+                        "enabled": bool(u.get("enabled", True)),
+                        "used_fmt": format_bytes(used_b),
+                        "quota_fmt": format_bytes(quota_b) if quota_b > 0 else "无限制",
+                        "share_link": self.links.build_instance_link(proto, inst, override_credential=u.get("uuid", ""), name_suffix=uname),
+                    })
+
                 inst_copy = dict(inst)
                 inst_copy.pop("private_key", None)
+                inst_copy.pop("users", None)
+                inst_copy["connect_host"] = addr_raw
+                inst_copy["tls_mode"] = tls_mode
                 inst_copy["share_link"] = link
-                inst_copy["user_count"] = len(inst.get("users") or [])
+                inst_copy["clash_snippet"] = f"proxies:\n{clash_entry}" if clash_entry else ""
+                inst_copy["client_json_label"] = json_label
+                inst_copy["client_json_snippet"] = json_snippet
+                inst_copy["surge_snippet"] = surge_line
+                inst_copy["user_count"] = len(users_preview)
+                inst_copy["users_preview"] = users_preview
                 inst_list.append(inst_copy)
             out.append({
                 "protocol": proto,
@@ -218,6 +254,9 @@ class PanelController:
                 "short": meta["short"],
                 "core": meta["core"],
                 "transport": meta.get("transport", ""),
+                "description": meta.get("description", ""),
+                "landing": bool(meta.get("landing")),
+                "fields": list(meta.get("fields", [])),
                 "service": meta["service"],
                 "service_active": svc_state["active"],
                 "multiuser": bool(meta.get("multiuser")),
@@ -287,11 +326,30 @@ class PanelController:
         if protocol not in PROTOCOL_CATALOG:
             raise ValueError(f"不支持的协议: {protocol}")
         meta = PROTOCOL_CATALOG[protocol]
+        mode = str(payload.get("mode") or ("add" if meta.get("multiport") else "replace"))
+        replace_port = int(payload["replace_port"]) if payload.get("replace_port") else None
+
+        existing_match: dict[str, Any] | None = None
+        if mode == "replace" and replace_port is not None:
+            for cand in self.store.get_protocol_instances(protocol):
+                if int(cand.get("port", -1)) == replace_port:
+                    existing_match = cand
+                    break
+
         defaults = self.generate_protocol_defaults(protocol)
         cfg: dict[str, Any] = {}
         for f in meta.get("fields", []):
             val = payload.get(f)
             if val is None or val == "":
+                # When editing an existing Reality node without rotating keys, preserve stored private_key/public_key pair
+                if existing_match and f == "private_key":
+                    req_pub = str(payload.get("public_key") or "").strip()
+                    if not req_pub or req_pub == str(existing_match.get("public_key") or ""):
+                        cfg["private_key"] = existing_match.get("private_key") or defaults.get("private_key")
+                        continue
+                if existing_match and f == "public_key" and not str(payload.get("private_key") or "").strip():
+                    cfg["public_key"] = existing_match.get("public_key") or defaults.get("public_key")
+                    continue
                 val = defaults.get(f)
             cfg[f] = val
         if "version" not in cfg and "snell" in protocol:
@@ -349,7 +407,8 @@ class PanelController:
             log.ok("订阅文件已自动刷新")
             return {"protocol": protocol, "port": saved["port"], "core": core, "share_link": share_link}
 
-        return self.tasks.submit(f"安装协议 {meta['name']} (:{port})", _job)
+        action_verb = "更新协议" if (mode == "replace" and existing_match is not None) else "安装协议"
+        return self.tasks.submit(f"{action_verb} {meta['name']} (:{port})", _job)
 
     def uninstall_protocol(self, protocol: str, port: int | None = None) -> dict[str, Any]:
         meta = PROTOCOL_CATALOG.get(protocol)

@@ -27,6 +27,9 @@
     railCollapsed: localStorage.getItem(RAIL_KEY) === "1",
     catalog: null,
     selectedProto: "vless",
+    nodeStudioMode: "detail",
+    inspectedNodeKey: "",
+    detailFormatTab: "uri",
     openQrs: new Set(),
     speedTimer: null,
     logTimer: null,
@@ -58,6 +61,7 @@
     moon: `<svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.9"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/></svg>`,
     eye: `<svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.9"><path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7-10-7-10-7Z"/><circle cx="12" cy="12" r="3"/></svg>`,
     eyeOff: `<svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.9"><path d="M17.94 17.94A10.07 10.07 0 0 1 12 20c-7 0-10-8-10-8a18.45 18.45 0 0 1 5.06-5.94M9.9 4.24A9.12 9.12 0 0 1 12 4c7 0 10 8 10 8a18.5 18.5 0 0 1-2.16 3.19m-6.72-1.07a3 3 0 1 1-4.24-4.24"/><line x1="1" y1="1" x2="23" y2="23"/></svg>`,
+    detail: `<svg viewBox="0 0 24 24" width="13.5" height="13.5" fill="none" stroke="currentColor" stroke-width="1.9"><circle cx="12" cy="12" r="9"/><line x1="12" y1="16" x2="12" y2="12"/><line x1="12" y1="8" x2="12.01" y2="8"/></svg>`,
     down: `<svg viewBox="0 0 12 12" width="11" height="11" fill="none" stroke="currentColor" stroke-width="2"><path d="M6 2v8M2.5 6.5L6 10l3.5-3.5"/></svg>`,
     up: `<svg viewBox="0 0 12 12" width="11" height="11" fill="none" stroke="currentColor" stroke-width="2"><path d="M6 10V2M2.5 5.5L6 2l3.5 3.5"/></svg>`,
     emptyNodes: `<svg viewBox="0 0 64 48" width="56" height="42" fill="none" stroke="currentColor" stroke-width="1.4"><rect x="4" y="14" width="16" height="20" rx="3"/><rect x="44" y="6" width="16" height="14" rx="3"/><rect x="44" y="28" width="16" height="14" rx="3"/><path d="M20 24h12c4 0 5-11 12-11" stroke-dasharray="3 3"/><path d="M32 24c4 0 5 11 12 11" stroke-dasharray="3 3"/></svg>`,
@@ -408,6 +412,10 @@
       if (info.status === "success") {
         st.className = "tag tag-ok mono";
         st.textContent = "DONE";
+        if (info.result && info.result.protocol && info.result.port) {
+          state.inspectedNodeKey = `${info.result.protocol}:${info.result.port}`;
+          state.nodeStudioMode = "detail";
+        }
         toast(`${title} 已完成`);
       } else {
         st.className = "tag tag-danger mono";
@@ -659,7 +667,7 @@
 
     const inboundHtml = flatNodes.length
       ? flatNodes.slice(0, 5).map((n) => `
-          <div class="flow-item" data-nav="nodes">
+          <div class="flow-item" data-inspect-node="${esc(`${n.proto}:${n.port}`)}">
             <div style="display:flex;align-items:center;gap:9px;min-width:0">
               <span class="pulse-dot ${n.active ? "is-ok" : "is-danger"}"></span>
               <div style="min-width:0">
@@ -922,6 +930,13 @@
     document.querySelectorAll("[data-nav]").forEach((el) => {
       el.onclick = () => navigate(el.dataset.nav);
     });
+    document.querySelectorAll("[data-inspect-node]").forEach((el) => {
+      el.onclick = () => {
+        state.inspectedNodeKey = el.dataset.inspectNode;
+        state.nodeStudioMode = "detail";
+        navigate("nodes");
+      };
+    });
     document.querySelectorAll("[data-q-copy]").forEach((b) => {
       b.onclick = (e) => copyText(b.dataset.qCopy, e.currentTarget);
     });
@@ -946,22 +961,389 @@
   }
 
   // ═══════════════════════════════════════════════════════════════════════════
-  // WORKSPACE 2: NODE STUDIO (7/5 Split: Deployed Nodes + Sticky Composer)
+  // WORKSPACE 2: NODE STUDIO (7/5 Split: Deployed Nodes + Inspector / Composer)
   // ═══════════════════════════════════════════════════════════════════════════
+
+  function formatTlsModeLabel(tlsMode) {
+    if (tlsMode === "reality") return "Reality (uTLS Vision)";
+    if (tlsMode === "acme_tls") return "TLS (Let's Encrypt 正式证书)";
+    if (tlsMode === "self_signed_tls") return "TLS (本地自签证书)";
+    return "无 TLS (明文 / 内层加密)";
+  }
+
+  function buildNodeSpecRows(p, inst) {
+    const proto = p.protocol;
+    const rows = [
+      { label: "连接地址", key: "Address", val: inst.connect_host || "-" },
+      { label: "监听端口", key: "Port", val: String(inst.port || "") },
+      { label: "协议类型", key: "Protocol", val: `${p.name} (${proto})` },
+      { label: "运行内核", key: "Engine", val: `${String(p.core || "").toUpperCase()} (${p.service})` },
+    ];
+
+    if (inst.uuid) rows.push({ label: "用户凭证", key: "UUID", val: inst.uuid });
+    if (proto === "vless" || proto === "vless-vision") {
+      rows.push({ label: "流控模式", key: "Flow", val: "xtls-rprx-vision" });
+    }
+    rows.push({ label: "传输安全", key: "Security", val: formatTlsModeLabel(inst.tls_mode) });
+    if (inst.sni) rows.push({ label: "伪装域名", key: "SNI / ServerName", val: inst.sni });
+    if (inst.public_key) rows.push({ label: "Reality 公钥", key: "Public Key (pbk)", val: inst.public_key });
+    if (proto === "vless" || proto === "vless-xhttp") {
+      rows.push({ label: "Short ID", key: "sid", val: inst.short_id || "(空)" });
+      rows.push({ label: "客户端指纹", key: "uTLS Fingerprint", val: "chrome" });
+    }
+    if (proto === "vless-ws" || proto === "vless-ws-notls") {
+      rows.push({ label: "传输协议", key: "Network", val: "ws (WebSocket)" });
+      rows.push({ label: "WebSocket 路径", key: "Path", val: inst.path || "/" });
+      if (inst.host || inst.sni) rows.push({ label: "伪装 Host 头", key: "Host", val: inst.host || inst.sni });
+    } else if (proto === "vless-xhttp") {
+      rows.push({ label: "传输协议", key: "Network", val: "xhttp (SplitHTTP · auto)" });
+      rows.push({ label: "XHTTP 路径", key: "Path", val: inst.path || "/" });
+    } else if (proto === "vless" || proto === "vless-vision") {
+      rows.push({ label: "传输协议", key: "Network", val: "tcp" });
+    }
+
+    if (inst.method) rows.push({ label: "加密算法", key: "Cipher Method", val: inst.method });
+    if (inst.auth_mode) {
+      rows.push({ label: "认证模式", key: "Auth Mode", val: inst.auth_mode === "noauth" ? "无认证 (仅内网/回环)" : "账号密码认证" });
+    }
+    if (inst.username && inst.auth_mode !== "noauth") {
+      rows.push({ label: "认证账号", key: "Username", val: inst.username });
+    }
+    if (inst.password && inst.auth_mode !== "noauth") {
+      rows.push({ label: "连接密码", key: "Password", val: inst.password });
+    }
+    if ("listen_addr" in inst) {
+      rows.push({ label: "绑定监听地址", key: "Listen IP", val: inst.listen_addr || "0.0.0.0 / :: (双栈全局)" });
+    }
+    rows.push({ label: "UDP 转发", key: "UDP Relay", val: p.udp ? "已启用 (TCP + UDP)" : "仅 TCP" });
+    return rows;
+  }
+
+  function renderWorkbenchTabsHtml(totalInst, selectedEntry, activeMode) {
+    const badge = selectedEntry ? `:${selectedEntry.inst.port}` : "";
+    const isDetailSide = activeMode === "detail" || activeMode === "edit";
+    return `
+      <div class="workbench-tabs" role="tablist" aria-label="节点工坊操作面板">
+        <button type="button" class="workbench-tab ${isDetailSide ? "is-active" : ""}" data-wb-tab="detail" ${totalInst === 0 ? "disabled" : ""}>
+          ${ICO.detail}
+          <span>节点详情</span>
+          ${badge ? `<span class="tag tag-accent mono">${esc(badge)}</span>` : ""}
+        </button>
+        <button type="button" class="workbench-tab ${activeMode === "create" ? "is-active" : ""}" data-wb-tab="create">
+          ${ICO.plus}
+          <span>新增节点</span>
+        </button>
+      </div>`;
+  }
+
+  function renderNodeInspectorInto(container, entry, totalInst) {
+    const { p, inst } = entry;
+    const specRows = buildNodeSpecRows(p, inst);
+    const fmtTabs = [
+      { id: "uri", label: "分享链接 & 二维码" },
+      ...(inst.clash_snippet ? [{ id: "clash", label: "Clash / Mihomo" }] : []),
+      ...(inst.client_json_snippet ? [{ id: "json", label: inst.client_json_label?.includes("Xray") ? "Xray JSON" : "Sing-box JSON" }] : []),
+      ...(inst.surge_snippet ? [{ id: "surge", label: "Surge" }] : []),
+    ];
+    if (!fmtTabs.some((t) => t.id === state.detailFormatTab)) {
+      state.detailFormatTab = "uri";
+    }
+
+    let snippetBody = "";
+    if (state.detailFormatTab === "uri") {
+      snippetBody = `
+        <div class="inline-qr-box" style="margin-top:0">
+          ${inst.share_link ? `<div class="qr-surface"><img data-qr-src="${esc(inst.share_link)}" alt="Node QR"></div>` : ""}
+          <div style="flex:1;min-width:190px;display:flex;flex-direction:column;gap:8px">
+            <div class="section-kicker mono" style="margin:0;color:var(--accent)">SHARE URI</div>
+            <div class="uri-full-box">${esc(inst.share_link || "暂无分享链接")}</div>
+            <div class="row-inline">
+              ${inst.share_link ? `<button type="button" class="btn btn-primary btn-xs" data-ins-copy="${esc(inst.share_link)}">${ICO.copy}<span>复制分享链接</span></button>` : ""}
+              ${inst.share_link ? `<button type="button" class="btn btn-secondary btn-xs" data-pop-qr="${esc(inst.share_link)}" data-pop-title="${esc(p.name)} :${esc(inst.port)}">${ICO.qr}<span>放大二维码</span></button>` : ""}
+            </div>
+          </div>
+        </div>`;
+    } else if (state.detailFormatTab === "clash") {
+      snippetBody = `
+        <div style="display:flex;flex-direction:column;gap:8px">
+          <pre class="snippet-code-box">${esc(inst.clash_snippet)}</pre>
+          <div style="display:flex;justify-content:flex-end">
+            <button type="button" class="btn btn-primary btn-xs" data-ins-copy="${esc(inst.clash_snippet)}">${ICO.copy}<span>复制 Clash YAML 节点片段</span></button>
+          </div>
+        </div>`;
+    } else if (state.detailFormatTab === "json") {
+      snippetBody = `
+        <div style="display:flex;flex-direction:column;gap:8px">
+          <pre class="snippet-code-box">${esc(inst.client_json_snippet)}</pre>
+          <div style="display:flex;justify-content:flex-end">
+            <button type="button" class="btn btn-primary btn-xs" data-ins-copy="${esc(inst.client_json_snippet)}">${ICO.copy}<span>复制 ${esc(inst.client_json_label || "JSON")}</span></button>
+          </div>
+        </div>`;
+    } else if (state.detailFormatTab === "surge") {
+      snippetBody = `
+        <div style="display:flex;flex-direction:column;gap:8px">
+          <pre class="snippet-code-box">${esc(inst.surge_snippet)}</pre>
+          <div style="display:flex;justify-content:flex-end">
+            <button type="button" class="btn btn-primary btn-xs" data-ins-copy="${esc(inst.surge_snippet)}">${ICO.copy}<span>复制 Surge 节点行</span></button>
+          </div>
+        </div>`;
+    }
+
+    const usersPreview = inst.users_preview || [];
+    const usersSection = p.multiuser
+      ? `
+        <div class="inspector-section-title">
+          <span>关联多用户通行证 (${usersPreview.length})</span>
+          <button type="button" class="btn btn-secondary btn-xs" id="btn-ins-goto-users">${ICO.users}<span>管理用户</span></button>
+        </div>
+        ${usersPreview.length
+          ? `<div class="inspector-user-list">
+              ${usersPreview.map((u) => `
+                <div class="inspector-user-row">
+                  <div class="row-inline" style="gap:8px;min-width:0">
+                    <span class="pulse-dot ${u.enabled ? "is-ok" : "is-danger"}"></span>
+                    <strong class="mono" style="font-size:12px">${esc(u.name)}</strong>
+                    <span class="muted mono" style="font-size:11px">${esc(u.used_fmt)} / ${esc(u.quota_fmt)}</span>
+                  </div>
+                  ${u.share_link ? `<button type="button" class="btn btn-secondary btn-xs" data-ins-copy="${esc(u.share_link)}">${ICO.copy}<span>链接</span></button>` : ""}
+                </div>`).join("")}
+             </div>`
+          : `<div class="muted" style="font-size:12px;padding:8px 10px;border:1px dashed var(--hairline);border-radius:var(--radius-sm)">当前仅使用节点默认主 UUID；如需按人分配独立流量配额，可前往「用户与订阅」签发子用户。</div>`
+        }`
+      : "";
+
+    const plainSheet = [
+      `[${p.name} · :${inst.port}]`,
+      ...specRows.map((r) => `${r.label} (${r.key}): ${r.val}`),
+      ...(inst.share_link ? [`分享链接: ${inst.share_link}`] : []),
+    ].join("\n");
+
+    container.innerHTML = `
+      ${renderWorkbenchTabsHtml(totalInst, entry, "detail")}
+
+      <div class="inspector-hero">
+        <div class="inspector-hero-top">
+          <div>
+            <div class="row-inline" style="gap:7px;margin-bottom:4px">
+              <strong style="font-size:15px">${esc(p.name)}</strong>
+              <span class="tag mono ${p.core === "singbox" ? "tag-accent" : ""}">${esc(p.core.toUpperCase())}</span>
+              <span class="tag mono ${p.service_active ? "tag-ok" : "tag-danger"}">${p.service_active ? "ACTIVE" : "STOPPED"}</span>
+            </div>
+            <div class="muted mono" style="font-size:11.5px">${esc(inst.connect_host || "-")} : ${esc(inst.port)} · ${esc(p.transport)}</div>
+          </div>
+          <span class="port-hero"><small>PORT</small>${esc(inst.port)}</span>
+        </div>
+        <div class="inspector-actions">
+          <button type="button" class="btn btn-primary btn-xs" id="btn-ins-edit">${ICO.edit}<span>编辑节点参数</span></button>
+          <button type="button" class="btn btn-secondary btn-xs" id="btn-ins-copy-sheet">${ICO.copy}<span>复制参数清单</span></button>
+          ${inst.share_link ? `<button type="button" class="btn btn-secondary btn-xs" data-pop-qr="${esc(inst.share_link)}" data-pop-title="${esc(p.name)} :${esc(inst.port)}">${ICO.qr}<span>二维码</span></button>` : ""}
+        </div>
+      </div>
+
+      <div class="inspector-section-title">
+        <span>核心连接参数明细</span>
+        <span class="mono">SPECIFICATION</span>
+      </div>
+      <div class="inspector-spec-list">
+        ${specRows.map((r) => `
+          <div class="inspector-spec-row">
+            <div class="inspector-spec-key">
+              <span>${esc(r.label)}</span>
+              <small>${esc(r.key)}</small>
+            </div>
+            <div class="inspector-spec-val">${esc(r.val)}</div>
+            <button type="button" class="icon-btn icon-btn-sm" data-ins-copy="${esc(r.val)}" title="复制 ${esc(r.label)}">${ICO.copy}</button>
+          </div>`).join("")}
+      </div>
+
+      <div class="inspector-section-title">
+        <span>客户端导入与配置片段</span>
+        <span class="mono">CLIENT EXPORT</span>
+      </div>
+      <div class="snippet-tabs">
+        ${fmtTabs.map((t) => `<button type="button" class="snippet-tab ${t.id === state.detailFormatTab ? "is-active" : ""}" data-fmt-tab="${esc(t.id)}">${esc(t.label)}</button>`).join("")}
+      </div>
+      ${snippetBody}
+
+      ${usersSection}
+    `;
+
+    $("btn-ins-edit").onclick = () => {
+      state.nodeStudioMode = "edit";
+      renderNodesWorkspace();
+    };
+    $("btn-ins-copy-sheet").onclick = (e) => copyText(plainSheet, e.currentTarget);
+    if ($("btn-ins-goto-users")) {
+      $("btn-ins-goto-users").onclick = () => navigate("access");
+    }
+    container.querySelectorAll("[data-fmt-tab]").forEach((b) => {
+      b.onclick = () => {
+        state.detailFormatTab = b.dataset.fmtTab;
+        renderNodeInspectorInto(container, entry, totalInst);
+        bindWorkbenchTabEvents(container, entry, totalInst);
+        container.querySelectorAll("img[data-qr-src]").forEach((img) => loadQrIntoImg(img, img.dataset.qrSrc));
+      };
+    });
+    container.querySelectorAll("[data-ins-copy]").forEach((b) => {
+      b.onclick = (e) => copyText(b.dataset.insCopy, e.currentTarget);
+    });
+    container.querySelectorAll("[data-pop-qr]").forEach((b) => {
+      b.onclick = () => showQR(b.dataset.popTitle, b.dataset.popQr);
+    });
+  }
+
+  async function renderNodeEditorInto(container, entry, totalInst) {
+    const { p, inst } = entry;
+    const cat = await ensureCatalog();
+    const meta = cat.protocols.find((x) => x.id === p.protocol) || { id: p.protocol, name: p.name, short: p.short, fields: p.fields || [] };
+
+    const fieldLabels = {
+      port: "监听端口 (1 - 65535)",
+      sni: "伪装域名 (SNI)",
+      uuid: "默认主用户 UUID",
+      password: "连接密码",
+      public_key: "Reality 公钥 (与服务端私钥配对)",
+      short_id: "Short ID",
+      path: "传输路径 (Path)",
+      host: "自定义 Host 头 (可选)",
+      method: "加密算法",
+      username: "认证用户名",
+      auth_mode: "认证方式",
+      listen_addr: "监听地址 (留空双栈全局)",
+    };
+
+    const isReality = (meta.fields || []).includes("private_key");
+    const editableFields = (meta.fields || []).filter((f) => f !== "private_key");
+
+    const fieldsHtml = editableFields.map((f) => {
+      const val = inst[f] ?? "";
+      const wide = ["uuid", "public_key", "password", "listen_addr"].includes(f);
+      if (f === "method") {
+        const list = meta.id.includes("ss2022") ? cat.ss2022_methods : cat.ss_legacy_methods;
+        return `<div class="field ${wide ? "full" : ""}"><label>${esc(fieldLabels[f])}</label><select name="${f}">${list.map((m) => `<option value="${esc(m)}" ${m === val ? "selected" : ""}>${esc(m)}</option>`).join("")}</select></div>`;
+      }
+      if (f === "auth_mode") {
+        const curMode = val || "password";
+        return `<div class="field"><label>${esc(fieldLabels[f])}</label><select name="${f}"><option value="password" ${curMode === "password" ? "selected" : ""}>账号密码认证</option><option value="noauth" ${curMode === "noauth" ? "selected" : ""}>无认证 (仅限本机 127.0.0.1 / 内网监听)</option></select></div>`;
+      }
+      if (f === "public_key" && isReality) {
+        return `
+          <div class="field full">
+            <label>${esc(fieldLabels[f])}</label>
+            <input type="hidden" name="private_key" value="">
+            <div class="form-row">
+              <input name="public_key" class="mono" readonly value="${esc(val)}">
+              <button type="button" class="btn btn-secondary btn-xs" id="btn-regen-reality-keys">${ICO.refresh}<span>轮换密钥对</span></button>
+            </div>
+          </div>`;
+      }
+      return `<div class="field ${wide ? "full" : ""}"><label>${esc(fieldLabels[f] || f)}</label><input name="${f}" class="mono" value="${esc(val)}"></div>`;
+    }).join("");
+
+    container.innerHTML = `
+      ${renderWorkbenchTabsHtml(totalInst, entry, "edit")}
+
+      <div class="panel-head" style="margin-bottom:12px">
+        <div class="panel-title">${ICO.edit}<span>修改节点参数 · ${esc(p.short || p.name)} (:${esc(inst.port)})</span></div>
+        <button type="button" class="btn btn-secondary btn-xs" id="btn-cancel-edit">返回详情</button>
+      </div>
+
+      <form class="form-grid" id="node-edit-form">
+        ${fieldsHtml}
+        <div class="field full row-inline" style="justify-content:flex-end;margin-top:6px">
+          <button type="button" class="btn btn-secondary btn-sm" id="btn-cancel-edit-2">取消</button>
+          <button type="submit" class="btn btn-primary btn-sm">保存修改并热重载服务</button>
+        </div>
+      </form>
+    `;
+
+    const goBack = () => {
+      state.nodeStudioMode = "detail";
+      renderNodesWorkspace();
+    };
+    $("btn-cancel-edit").onclick = goBack;
+    $("btn-cancel-edit-2").onclick = goBack;
+
+    if ($("btn-regen-reality-keys")) {
+      $("btn-regen-reality-keys").onclick = async () => {
+        try {
+          const fresh = (await api(`/api/protocols/defaults/${encodeURIComponent(p.protocol)}`)).data;
+          const form = $("node-edit-form");
+          form.private_key.value = fresh.private_key || "";
+          form.public_key.value = fresh.public_key || "";
+          toast("已生成新 Reality 密钥对，点击保存后生效");
+        } catch (err) {
+          toast(err.message, "err");
+        }
+      };
+    }
+
+    $("node-edit-form").onsubmit = async (e) => {
+      e.preventDefault();
+      const raw = Object.fromEntries(new FormData(e.target).entries());
+      if (!raw.private_key) delete raw.private_key;
+      const body = {
+        protocol: p.protocol,
+        mode: "replace",
+        replace_port: Number(inst.port),
+        ...raw,
+      };
+      try {
+        const r = await api("/api/protocols/install", { method: "POST", body });
+        watchTask(r.task_id, `更新 ${p.name} (:${body.port || inst.port})`);
+      } catch (err) {
+        toast(err.message, "err");
+      }
+    };
+  }
+
+  function bindWorkbenchTabEvents(container, selectedEntry, totalInst) {
+    container.querySelectorAll("[data-wb-tab]").forEach((b) => {
+      b.onclick = () => {
+        const targetTab = b.dataset.wbTab;
+        if (targetTab === "detail" && totalInst === 0) return;
+        state.nodeStudioMode = targetTab;
+        renderNodesWorkspace();
+      };
+    });
+  }
 
   async function renderNodesWorkspace() {
     const [pRes, dashRes] = await Promise.all([api("/api/protocols"), api("/api/dashboard")]);
     updateShellTelemetry(dashRes.data);
     const list = pRes.data || [];
-    const totalInst = list.reduce((acc, p) => acc + (p.instances || []).length, 0);
+
+    const nodeMap = new Map();
+    list.forEach((p) => {
+      (p.instances || []).forEach((inst) => {
+        nodeMap.set(`${p.protocol}:${inst.port}`, { p, inst });
+      });
+    });
+    const totalInst = nodeMap.size;
+
+    if (totalInst === 0) {
+      state.nodeStudioMode = "create";
+      state.inspectedNodeKey = "";
+    } else {
+      if (!state.inspectedNodeKey || !nodeMap.has(state.inspectedNodeKey)) {
+        state.inspectedNodeKey = nodeMap.keys().next().value;
+      }
+      if (!["detail", "create", "edit"].includes(state.nodeStudioMode)) {
+        state.nodeStudioMode = "detail";
+      }
+    }
+
+    const selectedEntry = state.inspectedNodeKey ? nodeMap.get(state.inspectedNodeKey) : null;
+    const isInspectActive = state.nodeStudioMode === "detail" || state.nodeStudioMode === "edit";
 
     const nodesHtml = list.length
       ? `<div class="node-stack">${list.map((p) => {
           const instHtml = (p.instances || []).map((inst) => {
             const key = `${p.protocol}:${inst.port}`;
+            const isSelected = isInspectActive && state.inspectedNodeKey === key;
             const isOpen = state.openQrs.has(key);
             return `
-              <div class="node-inst">
+              <div class="node-inst node-inst-clickable ${isSelected ? "is-selected" : ""}" data-select-node="${esc(key)}">
                 <div class="node-inst-top">
                   <div class="row-inline">
                     <span class="port-hero"><small>PORT</small>${esc(inst.port)}</span>
@@ -969,21 +1351,27 @@
                     ${inst.method ? `<span class="tag mono">${esc(inst.method)}</span>` : ""}
                     ${inst.path ? `<span class="tag mono">${esc(inst.path)}</span>` : ""}
                     ${p.multiuser ? `<span class="tag tag-accent mono">${inst.user_count || 0} 用户</span>` : ""}
+                    ${isSelected ? `<span class="tag tag-accent mono">检视中</span>` : ""}
                   </div>
-                  <div class="row-inline">
+                  <div class="row-inline" data-stop-node="1">
+                    <button type="button" class="btn ${isSelected ? "btn-primary" : "btn-secondary"} btn-xs" data-inspect-btn="${esc(key)}">${ICO.detail}<span>详情</span></button>
                     ${inst.share_link ? `<button type="button" class="btn ${isOpen ? "btn-primary" : "btn-secondary"} btn-xs" data-toggle-qr="${esc(key)}">${ICO.qr}<span>${isOpen ? "收起码" : "二维码"}</span></button>` : ""}
                     ${inst.share_link ? `<button type="button" class="btn btn-secondary btn-xs" data-copy-link="${esc(inst.share_link)}">${ICO.copy}<span>复制链接</span></button>` : ""}
                     <button type="button" class="btn btn-danger btn-xs" data-del-proto="${esc(p.protocol)}" data-del-port="${esc(inst.port)}">${ICO.trash}<span>卸载</span></button>
                   </div>
                 </div>
-                ${inst.share_link ? `<div class="copy-box"><input type="text" readonly value="${esc(inst.share_link)}"></div>` : ""}
+                <div class="node-inst-subline mono">
+                  <span>连接地址 ${esc(inst.connect_host || "-")}:${esc(inst.port)} · ${esc(formatTlsModeLabel(inst.tls_mode))}</span>
+                  <span style="color:var(--accent)">点击查看完整参数 / Clash / JSON</span>
+                </div>
+                ${inst.share_link ? `<div class="copy-box" data-stop-node="1"><input type="text" readonly value="${esc(inst.share_link)}"></div>` : ""}
                 ${isOpen && inst.share_link ? `
-                  <div class="inline-qr-box">
+                  <div class="inline-qr-box" data-stop-node="1">
                     <div class="qr-surface"><img data-qr-src="${esc(inst.share_link)}" alt="Node QR"></div>
                     <div style="flex:1;min-width:180px">
                       <div class="section-kicker mono" style="color:var(--accent)">CLIENT PROVISIONING</div>
                       <div style="font-weight:600;margin-bottom:4px">${esc(p.name)} (:${esc(inst.port)})</div>
-                      <p class="muted" style="font-size:12px;margin-bottom:10px">使用 Shadowrocket、v2rayN、Clash Meta 或 Hiddify 直接扫码导入，或复制链接配置为落地节点。</p>
+                      <p class="muted" style="font-size:12px;margin-bottom:10px">使用 Shadowrocket、v2rayN、Clash Meta 或 Hiddify 直接扫码导入，或在右侧「节点详情」查看分项参数。</p>
                       <button type="button" class="btn btn-secondary btn-xs" data-pop-qr="${esc(inst.share_link)}" data-pop-title="${esc(p.name)} :${esc(inst.port)}">放大二维码</button>
                     </div>
                   </div>` : ""}
@@ -1018,9 +1406,12 @@
       <div class="ws-header reveal">
         <div>
           <h2 class="ws-title">节点工坊</h2>
-          <p class="ws-sub">Sing-box 原生驱动 VLESS 主力与落地机协议共存管理，默认随机分配 20000+ 高位监听端口。</p>
+          <p class="ws-sub">Sing-box 原生驱动 VLESS 主力与落地机协议共存管理；点击任一节点即可在右侧检视完整连接参数、客户端配置片段与修改参数。</p>
         </div>
-        <span class="tag mono">${totalInst} ACTIVE INSTANCES</span>
+        <div class="row-inline">
+          <span class="tag mono">${totalInst} ACTIVE INSTANCES</span>
+          ${totalInst > 0 ? `<button type="button" class="btn ${state.nodeStudioMode === "create" ? "btn-secondary" : "btn-primary"} btn-sm" id="btn-studio-new">${ICO.plus}<span>新增节点</span></button>` : ""}
+        </div>
       </div>
 
       <div class="bento-7-5 reveal" style="--stagger:1">
@@ -1029,10 +1420,37 @@
       </div>
     `;
 
-    revokeQrBlobs();
-    document.querySelectorAll("img[data-qr-src]").forEach((img) => {
-      loadQrIntoImg(img, img.dataset.qrSrc);
+    const selectAndInspectNode = (key, scrollOnNarrow = false) => {
+      state.inspectedNodeKey = key;
+      state.nodeStudioMode = "detail";
+      renderNodesWorkspace().then(() => {
+        if (scrollOnNarrow && window.innerWidth <= 1080) {
+          $("inline-composer-card")?.scrollIntoView({ behavior: "smooth", block: "start" });
+        }
+      });
+    };
+
+    if ($("btn-studio-new")) {
+      $("btn-studio-new").onclick = () => {
+        state.nodeStudioMode = "create";
+        renderNodesWorkspace().then(() => {
+          if (window.innerWidth <= 1080) {
+            $("inline-composer-card")?.scrollIntoView({ behavior: "smooth", block: "start" });
+          }
+        });
+      };
+    }
+
+    document.querySelectorAll("[data-stop-node]").forEach((el) => {
+      el.onclick = (e) => e.stopPropagation();
     });
+    document.querySelectorAll("[data-select-node]").forEach((el) => {
+      el.onclick = () => selectAndInspectNode(el.dataset.selectNode, false);
+    });
+    document.querySelectorAll("[data-inspect-btn]").forEach((b) => {
+      b.onclick = () => selectAndInspectNode(b.dataset.inspectBtn, true);
+    });
+
     document.querySelectorAll("[data-copy-link]").forEach((b) => {
       b.onclick = (e) => copyText(b.dataset.copyLink, e.currentTarget);
     });
@@ -1054,6 +1472,9 @@
         if (!confirm(`确认卸载 ${proto} (端口 :${port})？此操作将立即停止监听该端口。`)) return;
         try {
           await api(`/api/protocols/${encodeURIComponent(proto)}?port=${encodeURIComponent(port)}`, { method: "DELETE" });
+          if (state.inspectedNodeKey === `${proto}:${port}`) {
+            state.inspectedNodeKey = "";
+          }
           toast(`已卸载 ${proto} :${port}`);
           renderNodesWorkspace();
         } catch (err) {
@@ -1062,7 +1483,25 @@
       };
     });
 
-    await renderProtocolComposerInto($("inline-composer-card"), false);
+    const workbenchEl = $("inline-composer-card");
+    if (state.nodeStudioMode === "detail" && selectedEntry) {
+      renderNodeInspectorInto(workbenchEl, selectedEntry, totalInst);
+      bindWorkbenchTabEvents(workbenchEl, selectedEntry, totalInst);
+    } else if (state.nodeStudioMode === "edit" && selectedEntry) {
+      await renderNodeEditorInto(workbenchEl, selectedEntry, totalInst);
+      bindWorkbenchTabEvents(workbenchEl, selectedEntry, totalInst);
+    } else {
+      const composerHost = document.createElement("div");
+      workbenchEl.innerHTML = renderWorkbenchTabsHtml(totalInst, selectedEntry, "create");
+      workbenchEl.appendChild(composerHost);
+      bindWorkbenchTabEvents(workbenchEl, selectedEntry, totalInst);
+      await renderProtocolComposerInto(composerHost, false);
+    }
+
+    revokeQrBlobs();
+    document.querySelectorAll("img[data-qr-src]").forEach((img) => {
+      loadQrIntoImg(img, img.dataset.qrSrc);
+    });
   }
 
   // ═══════════════════════════════════════════════════════════════════════════
